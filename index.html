@@ -357,7 +357,11 @@ body { -webkit-user-select:none; user-select:none; }
     return ["严重", "#fca5a5"];
   }
   function showAirQuality(data) {
-    if (!data || !data.current || typeof data.current.us_aqi === "undefined") return;
+    if (!data || !data.current || data.current.us_aqi === null || typeof data.current.us_aqi === "undefined") {
+      setText("aqi", "--");
+      setText("aqiLabel", "--");
+      return;
+    }
     var value = Math.round(data.current.us_aqi);
     var label = getAqiLabel(value);
     setText("aqi", value);
