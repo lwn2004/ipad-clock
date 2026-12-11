@@ -8,12 +8,13 @@
 <meta name="apple-mobile-web-app-title" content="广州天气时钟">
 <title>广州天气时钟</title>
 <style>
-* { box-sizing: border-box; }
-html, body { margin:0; width:100%; height:100%; overflow:hidden; background:#101820; color:#f4f7fa; font-family:Arial,"Helvetica Neue",sans-serif; }
+* { box-sizing:border-box; }
+html,body { margin:0; width:100%; height:100%; overflow:hidden; background:#101820; color:#f4f7fa; font-family:Arial,"Helvetica Neue",sans-serif; }
 body { -webkit-user-select:none; user-select:none; }
 .screen { width:100%; height:100%; min-height:320px; padding:3.5vh 5vw 2.5vh; display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-orient:vertical; -webkit-flex-direction:column; flex-direction:column; }
 .top { display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-pack:justify; -webkit-justify-content:space-between; justify-content:space-between; -webkit-box-align:center; -webkit-align-items:center; align-items:center; color:#9fb0bf; font-size:2.2vw; letter-spacing:1px; }
 .city { color:#e8eef3; font-size:2.5vw; font-weight:bold; }
+.switch { border:1px solid #526575; background:#1b2934; color:#e8eef3; border-radius:20px; padding:9px 17px; font-size:16px; font-family:inherit; outline:none; }
 .main { -webkit-box-flex:1; -webkit-flex:1; flex:1; display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-align:center; -webkit-align-items:center; align-items:center; -webkit-box-pack:justify; -webkit-justify-content:space-between; justify-content:space-between; min-height:0; }
 .clock { width:62%; }
 .time { font-size:17vw; line-height:1; font-weight:200; letter-spacing:-1vw; font-variant-numeric:tabular-nums; white-space:nowrap; }
@@ -30,6 +31,21 @@ body { -webkit-user-select:none; user-select:none; }
 .metric .value { color:#eaf0f5; font-size:2.8vw; }
 .status { color:#718493; text-align:right; font-size:1.45vw; min-height:2.4vh; padding-top:1vh; }
 #refresh { color:#8fb8d8; text-decoration:none; }
+#analogView { display:none; width:100%; height:100%; position:relative; -webkit-box-align:center; -webkit-box-pack:center; -webkit-align-items:center; -webkit-justify-content:center; align-items:center; justify-content:center; }
+#analogView.active { display:-webkit-box; display:-webkit-flex; display:flex; }
+.dial { position:relative; width: min(72vh, 72vw); width:72vmin; height:72vmin; max-width:660px; max-height:660px; border-radius:50%; border:2px solid #465765; background:-webkit-radial-gradient(center, ellipse, #1b2a36 0%, #111c26 72%, #0c151d 100%); background:radial-gradient(ellipse at center, #1b2a36 0%, #111c26 72%, #0c151d 100%); box-shadow:0 0 0 9px rgba(90,115,132,.08), 0 22px 55px rgba(0,0,0,.38), inset 0 0 35px rgba(0,0,0,.35); }
+.tick { position:absolute; left:50%; top:0; width:2px; height:100%; margin-left:-1px; }
+.tick:before { content:""; display:block; width:2px; height:3.1%; background:#8293a0; margin:0 auto; }
+.tick.major:before { width:4px; height:5.2%; background:#dce5eb; }
+.number { position:absolute; color:#e8eef3; font-size:clamp(18px,3.3vmin,30px); font-weight:300; width:12%; height:12%; line-height:1; text-align:center; margin:-6% 0 0 -6%; }
+.hand { position:absolute; left:50%; bottom:50%; -webkit-transform-origin:50% 100%; transform-origin:50% 100%; border-radius:8px; }
+.hour-hand { width:8px; height:25%; margin-left:-4px; background:#e8eef3; box-shadow:0 0 8px rgba(255,255,255,.12); }
+.minute-hand { width:5px; height:35%; margin-left:-2.5px; background:#b9cbd7; }
+.second-hand { width:2px; height:40%; margin-left:-1px; background:#e58b68; }
+.second-hand:after { content:""; position:absolute; width:2px; height:18%; left:0; top:100%; background:#e58b68; }
+.pin { position:absolute; width:15px; height:15px; left:50%; top:50%; margin:-7.5px 0 0 -7.5px; border-radius:50%; background:#e58b68; border:3px solid #f3d2c4; z-index:5; }
+.analog-label { position:absolute; top:65%; left:0; width:100%; text-align:center; color:#8194a2; font-size:12px; letter-spacing:3px; }
+#analogView .switch { position:absolute; right:5vw; top:3.5vh; }
 @media (orientation:portrait) {
  .screen { padding:4vh 6vw; }
  .top { font-size:4vw; }
@@ -46,25 +62,22 @@ body { -webkit-user-select:none; user-select:none; }
  .metric .label { font-size:3vw; }
  .metric .value { font-size:4.5vw; }
  .status { font-size:2.5vw; }
+ .dial { width:82vmin; height:82vmin; }
 }
 </style>
 </head>
 <body>
-<div class="screen">
+<div class="screen" id="digitalView">
   <div class="top">
     <div class="city">GUANGZHOU · 广州</div>
     <div id="weekday">正在读取日期</div>
+    <button class="switch" id="toAnalog">◷ 指针时钟</button>
   </div>
   <div class="main">
-    <div class="clock">
-      <div class="time" id="time">--:--</div>
-      <div class="date" id="date">----</div>
-    </div>
+    <div class="clock"><div class="time" id="time">--:--</div><div class="date" id="date">----</div></div>
     <div class="weather">
-      <div class="icon" id="icon">…</div>
-      <div class="temp" id="temp">--°</div>
-      <div class="desc" id="desc">正在获取天气</div>
-      <div class="feels" id="feels">体感 --°C</div>
+      <div class="icon" id="icon">…</div><div class="temp" id="temp">--°</div>
+      <div class="desc" id="desc">正在获取天气</div><div class="feels" id="feels">体感 --°C</div>
     </div>
   </div>
   <div class="divider"></div>
@@ -75,6 +88,18 @@ body { -webkit-user-select:none; user-select:none; }
     <div class="metric"><div class="label">风速</div><div class="value" id="wind">-- km/h</div></div>
   </div>
   <div class="status"><span id="updated">天气数据尚未更新</span>　<a id="refresh" href="javascript:void(0)">刷新天气</a></div>
+</div>
+<div id="analogView">
+  <button class="switch" id="toDigital">▤ 数字天气</button>
+  <div class="dial" id="dial">
+    <div id="ticks"></div>
+    <div id="numbers"></div>
+    <div class="hand hour-hand" id="hourHand"></div>
+    <div class="hand minute-hand" id="minuteHand"></div>
+    <div class="hand second-hand" id="secondHand"></div>
+    <div class="pin"></div>
+    <div class="analog-label">GUANGZHOU</div>
+  </div>
 </div>
 <script type="text/javascript">
 (function () {
@@ -88,6 +113,61 @@ body { -webkit-user-select:none; user-select:none; }
   }
   tick();
   window.setInterval(tick, 1000);
+
+  var ticks = document.getElementById("ticks"), nums = document.getElementById("numbers");
+  for (var i = 0; i < 60; i++) {
+    var mark = document.createElement("div");
+    mark.className = "tick" + (i % 5 === 0 ? " major" : "");
+    mark.style.webkitTransform = "rotate(" + (i * 6) + "deg)";
+    mark.style.transform = "rotate(" + (i * 6) + "deg)";
+    ticks.appendChild(mark);
+  }
+  for (var j = 1; j <= 12; j++) {
+    var el = document.createElement("div");
+    el.className = "number";
+    el.innerHTML = j;
+    var angle = (j * 30 - 90) * Math.PI / 180;
+    var radius = 39;
+    el.style.left = (50 + Math.cos(angle) * radius) + "%";
+    el.style.top = (50 + Math.sin(angle) * radius) + "%";
+    nums.appendChild(el);
+  }
+  function handTick() {
+    var d = new Date();
+    var ms = d.getMilliseconds();
+    var sec = d.getSeconds() + ms / 1000;
+    var min = d.getMinutes() + sec / 60;
+    var hour = (d.getHours() % 12) + min / 60;
+    document.getElementById("secondHand").style.webkitTransform = "rotate(" + (sec * 6) + "deg)";
+    document.getElementById("secondHand").style.transform = "rotate(" + (sec * 6) + "deg)";
+    document.getElementById("minuteHand").style.webkitTransform = "rotate(" + (min * 6) + "deg)";
+    document.getElementById("minuteHand").style.transform = "rotate(" + (min * 6) + "deg)";
+    document.getElementById("hourHand").style.webkitTransform = "rotate(" + (hour * 30) + "deg)";
+    document.getElementById("hourHand").style.transform = "rotate(" + (hour * 30) + "deg)";
+    window.setTimeout(handTick, 40);
+  }
+  handTick();
+
+  function setView(which) {
+    var digital = document.getElementById("digitalView");
+    var analog = document.getElementById("analogView");
+    if (which === "analog") {
+      digital.style.display = "none";
+      analog.className = "active";
+    } else {
+      analog.className = "";
+      analog.style.display = "none";
+      digital.style.display = "-webkit-box";
+      digital.style.display = "-webkit-flex";
+      digital.style.display = "flex";
+    }
+    try { window.localStorage.setItem("gz_clock_view", which); } catch (e) {}
+  }
+  document.getElementById("toAnalog").onclick = function () { setView("analog"); };
+  document.getElementById("toDigital").onclick = function () { setView("digital"); };
+  try {
+    if (window.localStorage.getItem("gz_clock_view") === "analog") setView("analog");
+  } catch (e) {}
 
   function weatherInfo(code, day) {
     if (code === 0) return day ? ["☀️","晴朗"] : ["🌙","晴朗"];
@@ -107,10 +187,8 @@ body { -webkit-user-select:none; user-select:none; }
     if (!data || !data.current || !data.daily) return;
     var c = data.current, d = data.daily;
     var info = weatherInfo(Number(c.weather_code), Number(c.is_day) === 1);
-    setText("icon", info[0]);
-    setText("temp", Math.round(c.temperature_2m) + "°");
-    setText("desc", info[1]);
-    setText("feels", "体感 " + Math.round(c.apparent_temperature) + "°C");
+    setText("icon", info[0]); setText("temp", Math.round(c.temperature_2m) + "°");
+    setText("desc", info[1]); setText("feels", "体感 " + Math.round(c.apparent_temperature) + "°C");
     setText("max", Math.round(d.temperature_2m_max[0]) + "°C");
     setText("min", Math.round(d.temperature_2m_min[0]) + "°C");
     setText("humidity", Math.round(c.relative_humidity_2m) + "%");
@@ -119,42 +197,25 @@ body { -webkit-user-select:none; user-select:none; }
     setText("updated", (cached ? "缓存数据 · " : "天气更新 · ") + pad(now.getHours()) + ":" + pad(now.getMinutes()));
   }
   function loadCache() {
-    try {
-      var s = window.localStorage.getItem("gz_clock_weather");
-      if (s) showWeather(JSON.parse(s), true);
-    } catch (e) {}
+    try { var s = window.localStorage.getItem("gz_clock_weather"); if (s) showWeather(JSON.parse(s), true); } catch (e) {}
   }
   function loadWeather() {
     var url = "https://api.open-meteo.com/v1/forecast?latitude=23.1291&longitude=113.2644&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=Asia%2FShanghai&forecast_days=1";
-    var xhr = new XMLHttpRequest();
-    xhr.open("GET", url, true);
-    xhr.timeout = 15000;
+    var xhr = new XMLHttpRequest(); xhr.open("GET", url, true); xhr.timeout = 15000;
     xhr.onreadystatechange = function () {
       if (xhr.readyState === 4) {
         if (xhr.status >= 200 && xhr.status < 300) {
-          try {
-            var data = JSON.parse(xhr.responseText);
-            showWeather(data, false);
-            try { window.localStorage.setItem("gz_clock_weather", xhr.responseText); } catch (e) {}
-          } catch (e) {
-            setText("updated", "天气数据解析失败，保留时钟");
-          }
-        } else {
-          setText("updated", "天气暂不可用，显示缓存");
-        }
+          try { var data = JSON.parse(xhr.responseText); showWeather(data, false); try { window.localStorage.setItem("gz_clock_weather", xhr.responseText); } catch (e) {} }
+          catch (e) { setText("updated", "天气数据解析失败，保留时钟"); }
+        } else { setText("updated", "天气暂不可用，显示缓存"); }
       }
     };
     xhr.onerror = function () { setText("updated", "网络不可用，显示缓存"); };
     xhr.ontimeout = function () { setText("updated", "天气请求超时，显示缓存"); };
     try { xhr.send(null); } catch (e) { setText("updated", "无法连接天气服务"); }
   }
-  loadCache();
-  loadWeather();
-  window.setInterval(loadWeather, 30 * 60 * 1000);
-  document.getElementById("refresh").onclick = function () {
-    setText("updated", "正在刷新天气…");
-    loadWeather();
-  };
+  loadCache(); loadWeather(); window.setInterval(loadWeather, 30 * 60 * 1000);
+  document.getElementById("refresh").onclick = function () { setText("updated", "正在刷新天气…"); loadWeather(); };
 }());
 </script>
 </body>
