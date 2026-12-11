@@ -399,7 +399,8 @@ body { -webkit-user-select:none; user-select:none; }
     setText("humidity", Math.round(c.relative_humidity_2m) + "%");
     setText("wind", Math.round(c.wind_speed_10m) + " km/h");
     setText("precip", getPrecipitationProbability(data));
-    setText("uv", getCurrentHourlyValue(data, "uv_index"));
+    var uvValue = getCurrentHourlyValue(data, "uv_index");
+    setText("uv", uvValue === null ? "--" : uvValue);
     var now = new Date();
     setText("updated", (cached ? "缓存数据 · " : "天气更新 · ") + pad(now.getHours()) + ":" + pad(now.getMinutes()));
   }
