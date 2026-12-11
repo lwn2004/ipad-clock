@@ -153,6 +153,9 @@ body { -webkit-user-select:none; user-select:none; }
     var analog = document.getElementById("analogView");
     if (which === "analog") {
       digital.style.display = "none";
+      analog.style.display = "-webkit-box";
+      analog.style.display = "-webkit-flex";
+      analog.style.display = "flex";
       analog.className = "active";
     } else {
       analog.className = "";
