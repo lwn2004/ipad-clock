@@ -164,7 +164,7 @@ body { -webkit-user-select:none; user-select:none; }
       }
       if (offset < days) break;
       offset -= days;
-      if (isLeap && month === leap) isLeap = false;
+      if (isLeap && month === leap + 1) isLeap = false;
     }
     return "农历" + (isLeap ? "闰" : "") + lunarMonths[month - 1] + lunarDays[offset];
   }
