@@ -41,9 +41,11 @@ body { -webkit-user-select:none; user-select:none; }
 .temp-range { display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-orient:vertical; -webkit-flex-direction:column; flex-direction:column; font-size:3.6vh; line-height:1.35; font-weight:500; white-space:nowrap; }
 .temp-max { color:#f0c3cb; }
 .temp-min { color:#b4d5f6; }
-.environment-data { width:29%; display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-orient:vertical; -webkit-flex-direction:column; flex-direction:column; -webkit-box-align:end; -webkit-align-items:flex-end; align-items:flex-end; -webkit-box-pack:center; -webkit-justify-content:center; justify-content:center; font-size:2.8vh; line-height:1.4; color:#edf1f6; }
-.environment-item { display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-align:center; -webkit-align-items:center; align-items:center; white-space:nowrap; }
-.environment-label { color:rgba(214,224,235,.6); font-size:2vh; margin-right:.7vw; }
+.environment-data { width:29%; display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-orient:vertical; -webkit-flex-direction:column; flex-direction:column; -webkit-box-pack:center; -webkit-justify-content:center; justify-content:center; font-size:2.5vh; line-height:1.4; color:#edf1f6; }
+.environment-row { width:100%; display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-pack:justify; -webkit-justify-content:space-between; justify-content:space-between; -webkit-box-align:center; -webkit-align-items:center; align-items:center; }
+.environment-item { width:50%; display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-align:center; -webkit-align-items:center; align-items:center; white-space:nowrap; }
+.environment-label { color:rgba(214,224,235,.6); font-size:1.8vh; margin-right:.5vw; }
+.aqi-label { font-size:1.7vh; margin-left:.3vw; color:#86efac; }
 .status { color:#647283; text-align:right; font-size:1.25vh; min-height:1.8vh; padding-top:.4vh; }
 #refresh { color:#8faed1; text-decoration:none; }
 #analogView { display:none; width:100%; height:100%; position:relative; -webkit-box-align:center; -webkit-box-pack:center; -webkit-align-items:center; -webkit-justify-content:center; align-items:center; justify-content:center; }
@@ -84,8 +86,9 @@ body { -webkit-user-select:none; user-select:none; }
  .temp-value { font-size:8.5vh; }
  .temp-unit { font-size:2.5vh; }
  .temp-range { font-size:2.8vh; }
- .environment-data { width:29%; font-size:2.2vh; }
- .environment-label { font-size:1.6vh; margin-right:.5vw; }
+ .environment-data { width:29%; font-size:1.9vh; }
+ .environment-label { font-size:1.35vh; margin-right:.35vw; }
+ .aqi-label { font-size:1.25vh; }
  .status { font-size:1.1vh; }
  .dial { width:82vmin; height:82vmin; }
 }
@@ -125,9 +128,14 @@ body { -webkit-user-select:none; user-select:none; }
       <div class="temp-range"><span class="temp-max" id="max">--°</span><span class="temp-min" id="min">--°</span></div>
     </div>
     <div class="environment-data">
-      <div class="environment-item"><span class="environment-label">湿度</span><span id="humidity">--%</span></div>
-      <div class="environment-item"><span class="environment-label">体感</span><span id="feels">--°C</span></div>
-      <div class="environment-item"><span class="environment-label">风速</span><span id="wind">-- km/h</span></div>
+      <div class="environment-row">
+        <div class="environment-item"><span class="environment-label">湿度</span><span id="humidity">--%</span></div>
+        <div class="environment-item"><span class="environment-label">AQI</span><span id="aqi">--</span><span class="aqi-label" id="aqiLabel">--</span></div>
+      </div>
+      <div class="environment-row">
+        <div class="environment-item"><span class="environment-label">体感</span><span id="feels">--°C</span></div>
+        <div class="environment-item"><span class="environment-label">UV</span><span id="uv">--</span></div>
+      </div>
     </div>
   </div>
   <div class="status"><span id="updated">天气数据尚未更新</span>　<a id="refresh" href="javascript:void(0)">刷新天气</a></div>
@@ -323,17 +331,60 @@ body { -webkit-user-select:none; user-select:none; }
     return ["🌥","天气变化"];
   }
   function setText(id, value) { document.getElementById(id).innerHTML = value; }
-  function getPrecipitationProbability(data) {
-    if (!data.hourly || !data.hourly.time || !data.hourly.precipitation_probability) return "--";
+  function getCurrentHourlyValue(data, field) {
+    if (!data.hourly || !data.hourly.time || !data.hourly[field]) return null;
     var now = new Date();
     var key = now.getFullYear() + "-" + pad(now.getMonth()+1) + "-" + pad(now.getDate()) + "T" + pad(now.getHours());
     for (var i = 0; i < data.hourly.time.length; i++) {
       if (data.hourly.time[i].substring(0, 13) === key) {
-        var value = data.hourly.precipitation_probability[i];
-        return value === null || typeof value === "undefined" ? "--" : Math.round(value) + "%";
+        var value = data.hourly[field][i];
+        return value === null || typeof value === "undefined" ? null : Math.round(value);
       }
     }
-    return "--";
+    return null;
+  }
+  function getPrecipitationProbability(data) {
+    var value = getCurrentHourlyValue(data, "precipitation_probability");
+    return value === null ? "--" : value + "%";
+  }
+  function getAqiLabel(value) {
+    if (value === null || typeof value === "undefined" || isNaN(value)) return ["--", "#9aa6b2"];
+    if (value <= 50) return ["优", "#86efac"];
+    if (value <= 100) return ["良", "#fde68a"];
+    if (value <= 150) return ["轻度", "#fdba74"];
+    if (value <= 200) return ["中度", "#fca5a5"];
+    if (value <= 300) return ["重度", "#c4b5fd"];
+    return ["严重", "#fca5a5"];
+  }
+  function showAirQuality(data) {
+    if (!data || !data.current || typeof data.current.us_aqi === "undefined") return;
+    var value = Math.round(data.current.us_aqi);
+    var label = getAqiLabel(value);
+    setText("aqi", value);
+    setText("aqiLabel", label[0]);
+    document.getElementById("aqiLabel").style.color = label[1];
+  }
+  function loadAirQualityCache() {
+    try {
+      var saved = window.localStorage.getItem("gz_clock_aqi");
+      if (saved) showAirQuality(JSON.parse(saved));
+    } catch (e) {}
+  }
+  function loadAirQuality() {
+    var url = "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=23.1291&longitude=113.2644&current=us_aqi&timezone=Asia%2FShanghai&forecast_days=1";
+    var xhr = new XMLHttpRequest();
+    xhr.open("GET", url, true);
+    xhr.timeout = 15000;
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState === 4 && xhr.status >= 200 && xhr.status < 300) {
+        try {
+          var data = JSON.parse(xhr.responseText);
+          showAirQuality(data);
+          try { window.localStorage.setItem("gz_clock_aqi", xhr.responseText); } catch (e) {}
+        } catch (e) {}
+      }
+    };
+    try { xhr.send(null); } catch (e) {}
   }
   function showWeather(data, cached) {
     if (!data || !data.current || !data.daily) return;
@@ -348,6 +399,7 @@ body { -webkit-user-select:none; user-select:none; }
     setText("humidity", Math.round(c.relative_humidity_2m) + "%");
     setText("wind", Math.round(c.wind_speed_10m) + " km/h");
     setText("precip", getPrecipitationProbability(data));
+    setText("uv", getCurrentHourlyValue(data, "uv_index"));
     var now = new Date();
     setText("updated", (cached ? "缓存数据 · " : "天气更新 · ") + pad(now.getHours()) + ":" + pad(now.getMinutes()));
   }
@@ -355,7 +407,7 @@ body { -webkit-user-select:none; user-select:none; }
     try { var s = window.localStorage.getItem("gz_clock_weather"); if (s) showWeather(JSON.parse(s), true); } catch (e) {}
   }
   function loadWeather() {
-    var url = "https://api.open-meteo.com/v1/forecast?latitude=23.1291&longitude=113.2644&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m&hourly=precipitation_probability&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=Asia%2FShanghai&forecast_days=1";
+    var url = "https://api.open-meteo.com/v1/forecast?latitude=23.1291&longitude=113.2644&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m&hourly=precipitation_probability,uv_index&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=Asia%2FShanghai&forecast_days=1";
     var xhr = new XMLHttpRequest(); xhr.open("GET", url, true); xhr.timeout = 15000;
     xhr.onreadystatechange = function () {
       if (xhr.readyState === 4) {
@@ -369,8 +421,15 @@ body { -webkit-user-select:none; user-select:none; }
     xhr.ontimeout = function () { setText("updated", "天气请求超时，显示缓存"); };
     try { xhr.send(null); } catch (e) { setText("updated", "无法连接天气服务"); }
   }
-  loadCache(); loadWeather(); window.setInterval(loadWeather, 30 * 60 * 1000);
-  document.getElementById("refresh").onclick = function () { setText("updated", "正在刷新天气…"); loadWeather(); };
+  loadCache(); loadWeather();
+  loadAirQualityCache(); loadAirQuality();
+  window.setInterval(loadWeather, 30 * 60 * 1000);
+  window.setInterval(loadAirQuality, 60 * 60 * 1000);
+  document.getElementById("refresh").onclick = function () {
+    setText("updated", "正在刷新天气…");
+    loadWeather();
+    loadAirQuality();
+  };
 }());
 </script>
 </body>
