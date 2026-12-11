@@ -9,7 +9,7 @@
 <title>广州天气时钟</title>
 <style>
 * { box-sizing:border-box; }
-html,body { margin:0; width:100%; height:100%; overflow:hidden; background:#101820; color:#f4f7fa; font-family:Arial,"Helvetica Neue",sans-serif; }
+html,body { margin:0; width:100%; height:100%; overflow:hidden; background:#101820; background:-webkit-radial-gradient(center,ellipse,#1c2b3a 0%,#101820 72%,#0a1118 100%); background:radial-gradient(ellipse at center,#1c2b3a 0%,#101820 72%,#0a1118 100%); color:#f4f7fa; font-family:Arial,"Helvetica Neue",sans-serif; }
 body { -webkit-user-select:none; user-select:none; }
 .screen { width:100%; height:100%; min-height:320px; padding:4vh 5vw 2.2vh; display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-orient:vertical; -webkit-flex-direction:column; flex-direction:column; }
 .top { display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-pack:justify; -webkit-justify-content:space-between; justify-content:space-between; -webkit-box-align:start; -webkit-align-items:flex-start; align-items:flex-start; color:#a9bbca; }
@@ -18,7 +18,6 @@ body { -webkit-user-select:none; user-select:none; }
 .weekday { display:inline-block; margin-left:1.2em; font-size:.82em; color:#8199ad; letter-spacing:1px; vertical-align:baseline; }
 .lunar { margin-top:.8vh; font-size:1.8vw; color:#8298a8; letter-spacing:2px; }
 .top-right { display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-align:center; -webkit-align-items:center; align-items:center; }
-.city { color:#8298a8; font-size:1.5vw; letter-spacing:3px; margin-right:1.5vw; }
 .switch { border:1px solid #526575; background:rgba(27,41,52,.85); color:#dce8f1; border-radius:20px; padding:8px 15px; font-size:15px; font-family:inherit; outline:none; }
 .main { -webkit-box-flex:1; -webkit-flex:1; flex:1; display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-orient:vertical; -webkit-flex-direction:column; flex-direction:column; -webkit-box-align:center; -webkit-align-items:center; align-items:center; -webkit-box-pack:center; -webkit-justify-content:center; justify-content:center; min-height:0; }
 .clock { width:100%; text-align:center; position:relative; top:-1.5vh; }
@@ -55,7 +54,6 @@ body { -webkit-user-select:none; user-select:none; }
  .screen { padding:3vh 6vw 2vh; }
  .date { font-size:3.5vw; }
  .lunar { font-size:2.8vw; }
- .city { font-size:2.4vw; letter-spacing:2px; margin-right:2vw; }
  .switch { padding:7px 12px; font-size:14px; }
  .main { -webkit-box-pack:center; -webkit-justify-content:center; justify-content:center; }
  .clock { top:-1vh; }
@@ -80,10 +78,7 @@ body { -webkit-user-select:none; user-select:none; }
       <div class="date"><span id="date">----</span><span id="weekday" class="weekday"></span></div>
       <div class="lunar" id="lunar">农历 --</div>
     </div>
-    <div class="top-right">
-      <div class="city">GUANGZHOU · 广州</div>
-      <button class="switch" id="toAnalog">◷ 指针时钟</button>
-    </div>
+    <div class="top-right"><button class="switch" id="toAnalog">◷ 指针时钟</button></div>
   </div>
   <div class="main">
     <div class="clock"><div class="time" id="time">--:--</div></div>
