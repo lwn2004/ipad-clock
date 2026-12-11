@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="广州天气时钟">
+<title>广州天气时钟</title>
+<style>
+* { box-sizing: border-box; }
+html, body { margin:0; width:100%; height:100%; overflow:hidden; background:#101820; color:#f4f7fa; font-family:Arial,"Helvetica Neue",sans-serif; }
+body { -webkit-user-select:none; user-select:none; }
+.screen { width:100%; height:100%; min-height:320px; padding:3.5vh 5vw 2.5vh; display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-orient:vertical; -webkit-flex-direction:column; flex-direction:column; }
+.top { display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-pack:justify; -webkit-justify-content:space-between; justify-content:space-between; -webkit-box-align:center; -webkit-align-items:center; align-items:center; color:#9fb0bf; font-size:2.2vw; letter-spacing:1px; }
+.city { color:#e8eef3; font-size:2.5vw; font-weight:bold; }
+.main { -webkit-box-flex:1; -webkit-flex:1; flex:1; display:-webkit-box; display:-webkit-flex; display:flex; -webkit-box-align:center; -webkit-align-items:center; align-items:center; -webkit-box-pack:justify; -webkit-justify-content:space-between; justify-content:space-between; min-height:0; }
+.clock { width:62%; }
+.time { font-size:17vw; line-height:1; font-weight:200; letter-spacing:-1vw; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.date { margin-top:2.5vh; font-size:3vw; color:#aebdca; letter-spacing:2px; }
+.weather { width:32%; text-align:center; padding:2vh 1vw; }
+.icon { font-size:9vw; line-height:1.15; }
+.temp { font-size:8vw; line-height:1.1; font-weight:300; }
+.desc { color:#d6e0e8; font-size:2.4vw; margin-top:1vh; }
+.feels { color:#8fa2b2; font-size:1.8vw; margin-top:1vh; }
+.divider { height:1px; background:#2c3b47; width:100%; }
+.bottom { display:-webkit-box; display:-webkit-flex; display:flex; -webkit-justify-content:space-around; justify-content:space-around; padding-top:2.4vh; padding-bottom:1vh; }
+.metric { text-align:center; width:25%; }
+.metric .label { color:#8295a5; font-size:1.8vw; margin-bottom:1vh; }
+.metric .value { color:#eaf0f5; font-size:2.8vw; }
+.status { color:#718493; text-align:right; font-size:1.45vw; min-height:2.4vh; padding-top:1vh; }
+#refresh { color:#8fb8d8; text-decoration:none; }
+@media (orientation:portrait) {
+ .screen { padding:4vh 6vw; }
+ .top { font-size:4vw; }
+ .city { font-size:5vw; }
+ .main { -webkit-box-orient:vertical; -webkit-flex-direction:column; flex-direction:column; -webkit-justify-content:center; justify-content:center; }
+ .clock { width:100%; text-align:center; }
+ .time { font-size:22vw; letter-spacing:-1vw; }
+ .date { font-size:4.5vw; }
+ .weather { width:100%; padding:2vh 0; }
+ .icon { font-size:12vw; }
+ .temp { font-size:12vw; }
+ .desc { font-size:4vw; }
+ .feels { font-size:3vw; }
+ .metric .label { font-size:3vw; }
+ .metric .value { font-size:4.5vw; }
+ .status { font-size:2.5vw; }
+}
+</style>
+</head>
+<body>
+<div class="screen">
+  <div class="top">
+    <div class="city">GUANGZHOU · 广州</div>
+    <div id="weekday">正在读取日期</div>
+  </div>
+  <div class="main">
+    <div class="clock">
+      <div class="time" id="time">--:--</div>
+      <div class="date" id="date">----</div>
+    </div>
+    <div class="weather">
+      <div class="icon" id="icon">…</div>
+      <div class="temp" id="temp">--°</div>
+      <div class="desc" id="desc">正在获取天气</div>
+      <div class="feels" id="feels">体感 --°C</div>
+    </div>
+  </div>
+  <div class="divider"></div>
+  <div class="bottom">
+    <div class="metric"><div class="label">今日最高</div><div class="value" id="max">--°C</div></div>
+    <div class="metric"><div class="label">今日最低</div><div class="value" id="min">--°C</div></div>
+    <div class="metric"><div class="label">相对湿度</div><div class="value" id="humidity">--%</div></div>
+    <div class="metric"><div class="label">风速</div><div class="value" id="wind">-- km/h</div></div>
+  </div>
+  <div class="status"><span id="updated">天气数据尚未更新</span>　<a id="refresh" href="javascript:void(0)">刷新天气</a></div>
+</div>
+<script type="text/javascript">
+(function () {
+  var days = ["星期日","星期一","星期二","星期三","星期四","星期五","星期六"];
+  function pad(n) { return n < 10 ? "0" + n : "" + n; }
+  function tick() {
+    var d = new Date();
+    document.getElementById("time").innerHTML = pad(d.getHours()) + ":" + pad(d.getMinutes());
+    document.getElementById("date").innerHTML = d.getFullYear() + "年" + (d.getMonth()+1) + "月" + d.getDate() + "日";
+    document.getElementById("weekday").innerHTML = days[d.getDay()];
+  }
+  tick();
+  window.setInterval(tick, 1000);
+
+  function weatherInfo(code, day) {
+    if (code === 0) return day ? ["☀️","晴朗"] : ["🌙","晴朗"];
+    if (code === 1 || code === 2) return ["🌤","少云"];
+    if (code === 3) return ["☁️","阴天"];
+    if (code === 45 || code === 48) return ["🌫","有雾"];
+    if (code >= 51 && code <= 57) return ["🌦","毛毛雨"];
+    if (code >= 61 && code <= 67) return ["🌧","下雨"];
+    if (code >= 71 && code <= 77) return ["❄️","降雪"];
+    if (code >= 80 && code <= 82) return ["🌧","阵雨"];
+    if (code >= 85 && code <= 86) return ["🌨","阵雪"];
+    if (code >= 95) return ["⛈","雷雨"];
+    return ["🌥","天气变化"];
+  }
+  function setText(id, value) { document.getElementById(id).innerHTML = value; }
+  function showWeather(data, cached) {
+    if (!data || !data.current || !data.daily) return;
+    var c = data.current, d = data.daily;
+    var info = weatherInfo(Number(c.weather_code), Number(c.is_day) === 1);
+    setText("icon", info[0]);
+    setText("temp", Math.round(c.temperature_2m) + "°");
+    setText("desc", info[1]);
+    setText("feels", "体感 " + Math.round(c.apparent_temperature) + "°C");
+    setText("max", Math.round(d.temperature_2m_max[0]) + "°C");
+    setText("min", Math.round(d.temperature_2m_min[0]) + "°C");
+    setText("humidity", Math.round(c.relative_humidity_2m) + "%");
+    setText("wind", Math.round(c.wind_speed_10m) + " km/h");
+    var now = new Date();
+    setText("updated", (cached ? "缓存数据 · " : "天气更新 · ") + pad(now.getHours()) + ":" + pad(now.getMinutes()));
+  }
+  function loadCache() {
+    try {
+      var s = window.localStorage.getItem("gz_clock_weather");
+      if (s) showWeather(JSON.parse(s), true);
+    } catch (e) {}
+  }
+  function loadWeather() {
+    var url = "https://api.open-meteo.com/v1/forecast?latitude=23.1291&longitude=113.2644&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=Asia%2FShanghai&forecast_days=1";
+    var xhr = new XMLHttpRequest();
+    xhr.open("GET", url, true);
+    xhr.timeout = 15000;
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState === 4) {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            var data = JSON.parse(xhr.responseText);
+            showWeather(data, false);
+            try { window.localStorage.setItem("gz_clock_weather", xhr.responseText); } catch (e) {}
+          } catch (e) {
+            setText("updated", "天气数据解析失败，保留时钟");
+          }
+        } else {
+          setText("updated", "天气暂不可用，显示缓存");
+        }
+      }
+    };
+    xhr.onerror = function () { setText("updated", "网络不可用，显示缓存"); };
+    xhr.ontimeout = function () { setText("updated", "天气请求超时，显示缓存"); };
+    try { xhr.send(null); } catch (e) { setText("updated", "无法连接天气服务"); }
+  }
+  loadCache();
+  loadWeather();
+  window.setInterval(loadWeather, 30 * 60 * 1000);
+  document.getElementById("refresh").onclick = function () {
+    setText("updated", "正在刷新天气…");
+    loadWeather();
+  };
+}());
+</script>
+</body>
+</html>
