@@ -50,11 +50,11 @@ body { -webkit-user-select:none; user-select:none; }
 #refresh { color:#8faed1; text-decoration:none; }
 #analogView { display:none; width:100%; height:100%; position:relative; -webkit-box-align:center; -webkit-box-pack:center; -webkit-align-items:center; -webkit-justify-content:center; align-items:center; justify-content:center; }
 #analogView.active { display:-webkit-box; display:-webkit-flex; display:flex; }
-.dial { position:relative; width: min(72vh, 72vw); width:72vmin; height:72vmin; max-width:660px; max-height:660px; border-radius:50%; border:2px solid #465765; background:-webkit-radial-gradient(center, ellipse, #1b2a36 0%, #111c26 72%, #0c151d 100%); background:radial-gradient(ellipse at center, #1b2a36 0%, #111c26 72%, #0c151d 100%); box-shadow:0 0 0 9px rgba(90,115,132,.08), 0 22px 55px rgba(0,0,0,.38), inset 0 0 35px rgba(0,0,0,.35); }
+.dial { position:relative; width:98vmin; height:98vmin; max-width:none; max-height:none; border-radius:50%; border:2px solid #465765; background:-webkit-radial-gradient(center, ellipse, #1b2a36 0%, #111c26 72%, #0c151d 100%); background:radial-gradient(ellipse at center, #1b2a36 0%, #111c26 72%, #0c151d 100%); box-shadow:0 0 0 9px rgba(90,115,132,.08), 0 22px 55px rgba(0,0,0,.38), inset 0 0 35px rgba(0,0,0,.35); }
 .tick { position:absolute; left:50%; top:0; width:2px; height:100%; margin-left:-1px; }
 .tick:before { content:""; display:block; width:2px; height:3.1%; background:#8293a0; margin:0 auto; }
 .tick.major:before { width:4px; height:5.2%; background:#dce5eb; }
-.number { position:absolute; color:#e8eef3; font-family:"Snell Roundhand","Apple Chancery","URW Chancery L",cursive; font-size:6.6vmin; font-weight:normal; font-style:italic; width:16%; height:16%; line-height:1; text-align:center; margin:-8% 0 0 -8%; }
+.number { position:absolute; color:#e8eef3; font-family:"Snell Roundhand","Apple Chancery","URW Chancery L",cursive; font-size:9vmin; font-weight:normal; font-style:italic; width:16%; height:16%; line-height:1; text-align:center; margin:-8% 0 0 -8%; }
 .hand { position:absolute; left:50%; bottom:50%; -webkit-transform-origin:50% 100%; transform-origin:50% 100%; border-radius:8px; }
 .hour-hand { width:8px; height:25%; margin-left:-4px; background:#e8eef3; box-shadow:0 0 8px rgba(255,255,255,.12); }
 .minute-hand { width:5px; height:35%; margin-left:-2.5px; background:#b9cbd7; }
@@ -90,7 +90,7 @@ body { -webkit-user-select:none; user-select:none; }
  .environment-label { font-size:1.35vh; margin-right:.35vw; }
  .aqi-label { font-size:1.25vh; }
  .status { font-size:1.1vh; }
- .dial { width:82vmin; height:82vmin; }
+ .dial { width:98vmin; height:98vmin; }
 }
 </style>
 </head>
