@@ -15,7 +15,7 @@ html, body {
   margin: 0;
   padding: 0;
   overflow: hidden;
-  background: #101820;
+  background: #000;
 }
 body {
   display: -webkit-box;
@@ -27,41 +27,174 @@ body {
   -webkit-box-pack: center;
   -webkit-justify-content: center;
   justify-content: center;
-  color: #f4f7fa;
+  color: #fff;
   -webkit-user-select: none;
   user-select: none;
   -webkit-font-smoothing: antialiased;
 }
+
+/* Clock Dashboard uses SF Compact Rounded for its main clock.
+   Font file is loaded when supported; older iOS falls back to Helvetica Neue. */
+@font-face {
+  font-family: "SFCompactRounded";
+  font-style: normal;
+  font-weight: 200;
+  src: url("https://raw.githubusercontent.com/teojs/clock-dashboard/main/public/fonts/SF-Pro/SFCompactRounded-Ultralight.woff2") format("woff2");
+}
+@font-face {
+  font-family: "SFCompactRounded";
+  font-style: normal;
+  font-weight: 500;
+  src: url("https://raw.githubusercontent.com/teojs/clock-dashboard/main/public/fonts/SF-Pro/SFCompactRounded-Medium.woff2") format("woff2");
+}
+
 #clock {
-  display: block;
+  display: -webkit-box;
+  display: -webkit-flex;
+  display: flex;
+  -webkit-box-align: center;
+  -webkit-align-items: center;
+  align-items: center;
+  -webkit-box-pack: center;
+  -webkit-justify-content: center;
+  justify-content: center;
   width: 100%;
-  text-align: center;
   white-space: nowrap;
-  font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
-  font-size: 30vw;
+  font-family: "SFCompactRounded", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  font-size: 44vw;
   line-height: 1;
   font-weight: 200;
-  letter-spacing: -0.055em;
+  letter-spacing: -0.18em;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-feature-settings: "tnum";
+  font-feature-settings: "tnum";
 }
+
+.digit {
+  position: relative;
+  display: inline-block;
+  width: 0.8em;
+  height: 0.8em;
+  margin: 0 -0.18em;
+  overflow: hidden;
+  vertical-align: middle;
+  z-index: 1;
+  -webkit-transition: -webkit-transform 0.6s linear;
+  transition: transform 0.6s linear;
+  -webkit-transform: rotate(0deg);
+  transform: rotate(0deg);
+}
+.digit-window {
+  display: -webkit-box;
+  display: -webkit-flex;
+  display: flex;
+  -webkit-box-orient: vertical;
+  -webkit-flex-direction: column;
+  flex-direction: column;
+  width: 100%;
+  -webkit-transform: translateY(0);
+  transform: translateY(0);
+}
+.digit-window.animating {
+  -webkit-transform: translateY(-0.8em);
+  transform: translateY(-0.8em);
+  -webkit-transition-property: -webkit-transform;
+  transition-property: transform;
+  -webkit-transition-timing-function: cubic-bezier(0.18, 0.18, 0.43, 1.34);
+  transition-timing-function: cubic-bezier(0.18, 0.18, 0.43, 1.34);
+  -webkit-transition-duration: 0.8s;
+  transition-duration: 0.8s;
+}
+.digit-item {
+  display: block;
+  height: 0.8em;
+  line-height: 0.8em;
+  text-align: center;
+  -webkit-flex-shrink: 0;
+  flex-shrink: 0;
+}
+.separator {
+  position: relative;
+  z-index: 10;
+  display: inline-block;
+  margin: 0 -0.08em;
+  line-height: 0.8em;
+  opacity: 0.98;
+  -webkit-filter: brightness(1.8);
+  filter: brightness(1.8);
+  -webkit-transform: translateY(-0.05em);
+  transform: translateY(-0.05em);
+}
+
 @media (orientation: landscape) {
-  #clock { font-size: 27vw; }
+  #clock { font-size: 44vw; }
 }
 </style>
 </head>
 <body>
-<div id="clock">--:--</div>
+<div id="clock" aria-label="Current time">
+  <span class="digit"><span class="digit-window"><span class="digit-item">0</span><span class="digit-item">0</span></span></span>
+  <span class="digit"><span class="digit-window"><span class="digit-item">0</span><span class="digit-item">0</span></span></span>
+  <span class="separator">:</span>
+  <span class="digit"><span class="digit-window"><span class="digit-item">0</span><span class="digit-item">0</span></span></span>
+  <span class="digit"><span class="digit-window"><span class="digit-item">0</span><span class="digit-item">0</span></span></span>
+</div>
 <script type="text/javascript">
+/*
+ * Rolling digit transition adapted from teojs/clock-dashboard:
+ * https://github.com/teojs/clock-dashboard
+ * Original project is licensed under CC BY-NC-SA 4.0.
+ */
 (function () {
   var clock = document.getElementById("clock");
+  var digits = clock.getElementsByClassName("digit");
+  var previous = "";
+  var delays = [500, 400, 300, 200];
 
   function twoDigits(value) {
     return value < 10 ? "0" + value : "" + value;
   }
 
+  function randomRotation() {
+    return Math.round((Math.random() * 12 - 6) * 10) / 10;
+  }
+
+  function setDigit(element, value, delay) {
+    var windowElement = element.getElementsByClassName("digit-window")[0];
+    var items = element.getElementsByClassName("digit-item");
+    var oldValue = items[0].innerHTML;
+
+    if (oldValue === value) return;
+
+    items[1].innerHTML = value;
+    element.style.webkitTransform = "rotate(" + randomRotation() + "deg)";
+    element.style.transform = "rotate(" + randomRotation() + "deg)";
+
+    windowElement.style.webkitTransitionDelay = delay + "ms";
+    windowElement.style.transitionDelay = delay + "ms";
+    windowElement.className = "digit-window animating";
+
+    window.setTimeout(function () {
+      windowElement.className = "digit-window";
+      items[0].innerHTML = value;
+      items[1].innerHTML = value;
+      windowElement.style.webkitTransitionDelay = "0ms";
+      windowElement.style.transitionDelay = "0ms";
+    }, 800 + delay);
+  }
+
   function updateClock() {
     var now = new Date();
-    var value = twoDigits(now.getHours()) + ":" + twoDigits(now.getMinutes());
-    clock.innerHTML = value;
+    var value = twoDigits(now.getHours()) + twoDigits(now.getMinutes());
+    var i;
+
+    if (value === previous) return;
+
+    for (i = 0; i < 4; i++) {
+      setDigit(digits[i], value.charAt(i), delays[i]);
+    }
+
+    previous = value;
   }
 
   updateClock();
