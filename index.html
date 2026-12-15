@@ -64,7 +64,6 @@ body {
   font-size: 44vw;
   line-height: 1;
   font-weight: 200;
-  letter-spacing: -0.18em;
   font-variant-numeric: tabular-nums;
   -webkit-font-feature-settings: "tnum";
   font-feature-settings: "tnum";
@@ -114,6 +113,7 @@ body {
   flex-shrink: 0;
 }
 .separator {
+  font-size: 95%;
   position: relative;
   z-index: 10;
   display: inline-block;
@@ -167,8 +167,9 @@ body {
     if (oldValue === value) return;
 
     items[1].innerHTML = value;
-    element.style.webkitTransform = "rotate(" + randomRotation() + "deg)";
-    element.style.transform = "rotate(" + randomRotation() + "deg)";
+    var rotation = randomRotation();
+    element.style.webkitTransform = "rotate(" + rotation + "deg)";
+    element.style.transform = "rotate(" + rotation + "deg)";
 
     windowElement.style.webkitTransitionDelay = delay + "ms";
     windowElement.style.transitionDelay = delay + "ms";
