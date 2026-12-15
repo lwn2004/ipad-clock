@@ -2,23 +2,30 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Clock">
 <title>Clock</title>
 <style>
-* { box-sizing: border-box; }
+* { -webkit-box-sizing: border-box; box-sizing: border-box; }
 html, body {
   width: 100%;
   height: 100%;
   margin: 0;
+  padding: 0;
   overflow: hidden;
   background: #101820;
 }
 body {
+  display: -webkit-box;
+  display: -webkit-flex;
   display: flex;
+  -webkit-box-align: center;
+  -webkit-align-items: center;
   align-items: center;
+  -webkit-box-pack: center;
+  -webkit-justify-content: center;
   justify-content: center;
   color: #f4f7fa;
   -webkit-user-select: none;
@@ -30,12 +37,11 @@ body {
   width: 100%;
   text-align: center;
   white-space: nowrap;
-  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
   font-size: 30vw;
   line-height: 1;
   font-weight: 200;
   letter-spacing: -0.055em;
-  font-variant-numeric: tabular-nums;
 }
 @media (orientation: landscape) {
   #clock { font-size: 27vw; }
@@ -44,17 +50,22 @@ body {
 </head>
 <body>
 <div id="clock">--:--</div>
-<script>
+<script type="text/javascript">
 (function () {
   var clock = document.getElementById("clock");
-  function update() {
-    var now = new Date();
-    var h = String(now.getHours()).padStart(2, "0");
-    var m = String(now.getMinutes()).padStart(2, "0");
-    clock.textContent = h + ":" + m;
+
+  function twoDigits(value) {
+    return value < 10 ? "0" + value : "" + value;
   }
-  update();
-  window.setInterval(update, 1000);
+
+  function updateClock() {
+    var now = new Date();
+    var value = twoDigits(now.getHours()) + ":" + twoDigits(now.getMinutes());
+    clock.innerHTML = value;
+  }
+
+  updateClock();
+  window.setInterval(updateClock, 1000);
 }());
 </script>
 </body>
