@@ -444,3 +444,13 @@ select {
 .preset-row:first-of-type {
   border-top: none;
 }
+
+/* 三期：暂停/备份/日志 */
+.hidden-file {
+  display: none;
+}
+
+.log-card p {
+  margin: 8px 0 0;
+  word-break: break-word;
+}

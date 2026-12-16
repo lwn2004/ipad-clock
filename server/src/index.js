@@ -25,6 +25,19 @@ const LAST_SEEN_WRITE_INTERVAL_MS = 30 * 1000;
 const BOOTSTRAP_MAX_FAILURES = 10;
 const BOOTSTRAP_LOCK_WINDOW_MS = 10 * 60 * 1000;
 const MAX_BODY_BYTES = 16 * 1024;
+const RESTORE_MAX_BODY_BYTES = 5 * 1024 * 1024;
+// 无限期暂停的哨兵值（2100-01-01 UTC）：paused_until 为 null=未暂停、
+// 未来 epoch=暂停到该时刻、此值=无限期。到期自动恢复，轮询时现算。
+const PAUSED_INDEFINITE = 4102444800000;
+const AUDIT_LOG_TYPES = [
+  'login_success', 'login_failure', 'password_change',
+  'message_create', 'message_update', 'message_cancel', 'message_republish',
+  'reminder_create', 'reminder_update', 'reminder_delete',
+  'preset_enable', 'preset_disable',
+  'device_claim', 'device_disable', 'device_enable',
+  'settings_update', 'pause', 'resume',
+  'backup_export', 'restore', 'weather_refresh_failed',
+];
 const DEFAULT_ALLOWED_ORIGIN = 'https://lwn2004.github.io';
 const MESSAGE_COLORS = ['#ffffff', '#ffd60a', '#ff9f0a', '#ff453a', '#30d158', '#64d2ff', '#ff6482'];
 const MESSAGE_FONT_SIZES = ['s', 'm', 'l', 'xl'];
@@ -58,9 +71,9 @@ function errorJson(error) {
   );
 }
 
-async function parseJsonBody(request) {
+async function parseJsonBody(request, maxBytes = MAX_BODY_BYTES) {
   const text = await request.text();
-  if (text.length > MAX_BODY_BYTES) fail(413, 'body_too_large', '请求体过大');
+  if (text.length > maxBytes) fail(413, 'body_too_large', '请求体过大');
   if (!text) return {};
   try {
     const data = JSON.parse(text);
@@ -126,6 +139,25 @@ async function recordAttempt(env, kind, request, username, success, now) {
   await env.DB.prepare(
     'INSERT INTO login_attempts (kind, ip, username, success, created_at, user_agent) VALUES (?, ?, ?, ?, ?, ?)',
   ).bind(kind, clientIp(request), username, success ? 1 : 0, now, userAgent(request)).run();
+}
+
+// 操作日志：写失败不阻塞主流程（迁移未应用、表不存在时也安全）。
+// detail 只放对象标题/名称等简短说明，绝不放密码/令牌。
+async function auditLog(env, now, type, detail = '') {
+  try {
+    await env.DB.prepare(
+      'INSERT INTO audit_logs (created_at, type, detail) VALUES (?, ?, ?)',
+    ).bind(now, type, String(detail).slice(0, 200)).run();
+  } catch (error) {
+    console.error('audit log failed:', error.message);
+  }
+}
+
+// epoch ms 转北京时间展示文本（日志 detail 用）。
+function formatBeijingDateTime(epoch) {
+  const d = new Date(epoch + 8 * 60 * 60 * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
 
 async function createSession(env, request, adminId, now) {
@@ -243,7 +275,11 @@ async function login(request, env, now) {
     await hashPassword(password);
   }
   await recordAttempt(env, 'login', request, username, ok, now);
-  if (!ok) fail(401, 'invalid_credentials', '用户名或密码不正确');
+  if (!ok) {
+    await auditLog(env, now, 'login_failure', `登录失败（用户名 ${username}）`);
+    fail(401, 'invalid_credentials', '用户名或密码不正确');
+  }
+  await auditLog(env, now, 'login_success', `登录成功（用户名 ${username}）`);
 
   const token = await createSession(env, request, admin.id, now);
   return json(
@@ -286,6 +322,7 @@ async function changePassword(request, env, now) {
   await env.DB.prepare(
     'DELETE FROM admin_sessions WHERE admin_id = ? AND token_hash <> ?',
   ).bind(admin.id, tokenHash).run();
+  await auditLog(env, now, 'password_change', '管理员修改了密码');
   return json({ ok: true }, 200, headers);
 }
 
@@ -324,13 +361,21 @@ async function readSettings(env) {
       // 单个设置损坏时忽略该键，走下面的整组回落。
     }
   }
+  // paused_until 与城市独立读：null/非法/已过期都归一为 null（未暂停），
+  // 到期自动恢复不依赖定时任务改状态。
+  const pausedUntil = Number.isInteger(stored.paused_until) && stored.paused_until > 0
+    ? stored.paused_until
+    : null;
   if (isValidLatitude(stored.latitude) && isValidLongitude(stored.longitude)) {
     const name = typeof stored.city_name === 'string' && stored.city_name.trim()
       ? stored.city_name.trim()
       : DEFAULT_CITY.city_name;
-    return { city_name: name, latitude: stored.latitude, longitude: stored.longitude };
+    return {
+      city_name: name, latitude: stored.latitude, longitude: stored.longitude,
+      paused_until: pausedUntil,
+    };
   }
-  return { ...DEFAULT_CITY };
+  return { ...DEFAULT_CITY, paused_until: pausedUntil };
 }
 
 async function writeSetting(env, key, value, now) {
@@ -345,9 +390,44 @@ async function writeSetting(env, key, value, now) {
   }
 }
 
+// 当前暂停状态：paused_until 在未来才算暂停中；过期视为已恢复。
+function pauseState(settings, now) {
+  const until = settings.paused_until;
+  const paused = until !== null && until > now;
+  return { paused, paused_until: paused ? until : null };
+}
+
 async function getSettings(request, env, now) {
   const { headers } = await requireAdmin(request, env, now);
-  return json(await readSettings(env), 200, headers);
+  const settings = await readSettings(env);
+  return json({ ...settings, ...pauseState(settings, now) }, 200, headers);
+}
+
+// 全局暂停：{until: epoch ms} 暂停到指定时刻（须为未来），
+// {until: null} 或不传 = 无限期暂停。暂停期间 state 不下发
+// 消息与提醒（时钟/天气照常），预约/过期照常流转。
+async function pauseDisplay(request, env, now) {
+  requireCsrfHeader(request);
+  const { headers } = await requireAdmin(request, env, now);
+  const body = await parseJsonBody(request);
+  let until = PAUSED_INDEFINITE;
+  if ('until' in body && body.until !== null && body.until !== undefined) {
+    until = parseEpochMs(body.until, 'until');
+    if (until <= now) fail(400, 'invalid_field', '恢复时间必须是未来时间');
+  }
+  await writeSetting(env, 'paused_until', until, now);
+  await auditLog(env, now, 'pause', until === PAUSED_INDEFINITE
+    ? '暂停显示（无限期）'
+    : `暂停显示（至 ${formatBeijingDateTime(until)}）`);
+  return json({ paused: true, paused_until: until }, 200, headers);
+}
+
+async function resumeDisplay(request, env, now) {
+  requireCsrfHeader(request);
+  const { headers } = await requireAdmin(request, env, now);
+  await writeSetting(env, 'paused_until', null, now);
+  await auditLog(env, now, 'resume', '恢复显示');
+  return json({ paused: false, paused_until: null }, 200, headers);
 }
 
 // 支持只传部分字段（与当前有效设置合并），但三字段总是整组落库，
@@ -383,7 +463,8 @@ async function putSettings(request, env, now) {
   await writeSetting(env, 'city_name', next.city_name, now);
   await writeSetting(env, 'latitude', next.latitude, now);
   await writeSetting(env, 'longitude', next.longitude, now);
-  return json(next, 200, headers);
+  await auditLog(env, now, 'settings_update', `天气城市设为「${next.city_name}」`);
+  return json({ ...next, ...pauseState(next, now) }, 200, headers);
 }
 
 // 上游 fetch 可注入：测试传 env.WEATHER_FETCH 假实现，不打真实网络；
@@ -513,6 +594,8 @@ export async function refreshWeather(env, now = Date.now(), fetchImpl = null) {
       status: 'error',
       error: String(error.message || error).slice(0, 200),
     });
+    await auditLog(env, now, 'weather_refresh_failed',
+      `天气抓取失败（${settings.city_name}）：${String(error.message || error).slice(0, 120)}`);
     throw error;
   }
 
@@ -751,6 +834,7 @@ async function claimPairing(request, env, now) {
     await reject(409, 'pairing_not_pending', '配对码已被使用');
   }
   await recordAttempt(env, 'pairing_claim', request, 'admin', true, now);
+  await auditLog(env, now, 'device_claim', `认领配对设备「${deviceName}」`);
   return json(
     { ok: true, pairing_id: pairing.id, device_name: deviceName },
     200,
@@ -792,6 +876,8 @@ async function setDeviceStatus(request, env, now, params, status) {
   }
   const device = await env.DB.prepare('SELECT * FROM devices WHERE id = ?')
     .bind(params.id).first();
+  await auditLog(env, now, status === 'disabled' ? 'device_disable' : 'device_enable',
+    `${status === 'disabled' ? '禁用' : '启用'}设备「${device.name}」`);
   return json({ device: publicDevice(device, now) }, 200, headers);
 }
 
@@ -974,6 +1060,8 @@ async function createMessage(request, env, now) {
   ).run();
   const publicationId = await insertPublication(env, messageId, publishAt, expiresAt, now);
   const row = await getPublicationRow(env, publicationId);
+  await auditLog(env, now, 'message_create',
+    `新建消息「${content.title || content.body.slice(0, 30)}」${publishAt > now ? '（预约）' : ''}`);
   return json({ publication: publicPublication(row, now) }, 201, headers);
 }
 
@@ -986,7 +1074,7 @@ function decodeCursor(raw) {
   try {
     const normalized = raw.replace(/-/g, '+').replace(/_/g, '/');
     const [createdAt, id] = JSON.parse(atob(normalized));
-    if (!Number.isInteger(createdAt) || typeof id !== 'string') throw new Error('bad');
+    if (!Number.isInteger(createdAt) || (typeof id !== 'string' && !Number.isInteger(id))) throw new Error('bad');
     return { createdAt, id };
   } catch {
     fail(400, 'invalid_cursor', 'cursor 不合法');
@@ -1090,6 +1178,8 @@ async function patchMessage(request, env, now, params) {
   ).bind(messageId, publishAt, expiresAt, updatedAt, row.id).run();
 
   const updated = await getPublicationRow(env, row.id);
+  await auditLog(env, now, 'message_update',
+    `编辑消息「${content.title || content.body.slice(0, 30)}」`);
   return json({ publication: publicPublication(updated, now) }, 200, headers);
 }
 
@@ -1105,6 +1195,8 @@ async function cancelMessage(request, env, now, params) {
     await env.DB.prepare(
       "UPDATE message_publications SET status = 'cancelled', cancelled_at = ?, updated_at = ? WHERE id = ?",
     ).bind(now, updatedAt, row.id).run();
+    await auditLog(env, now, 'message_cancel',
+      `取消消息「${row.title || row.body.slice(0, 30)}」`);
   }
   const updated = await getPublicationRow(env, row.id);
   return json({ publication: publicPublication(updated, now) }, 200, headers);
@@ -1120,6 +1212,8 @@ async function republishMessage(request, env, now, params) {
   // 新批次共享消息主体、独立未读；之后编辑任一批次走写时复制。
   const publicationId = await insertPublication(env, row.message_id, publishAt, expiresAt, now);
   const created = await getPublicationRow(env, publicationId);
+  await auditLog(env, now, 'message_republish',
+    `重新发布消息「${row.title || row.body.slice(0, 30)}」`);
   return json({ publication: publicPublication(created, now) }, 201, headers);
 }
 
@@ -1386,6 +1480,7 @@ async function createReminder(request, env, now) {
   const body = await parseJsonBody(request);
   const fields = parseReminder(body);
   const row = await insertReminder(env, fields, null, now);
+  await auditLog(env, now, 'reminder_create', `新建提醒「${fields.title}」`);
   return json(publicReminder(row, beijingToday(now)), 201, headers);
 }
 
@@ -1410,6 +1505,7 @@ async function patchReminder(request, env, now, params) {
   ).run();
   const row = await env.DB.prepare('SELECT * FROM reminders WHERE id = ?')
     .bind(params.id).first();
+  await auditLog(env, now, 'reminder_update', `编辑提醒「${fields.title}」`);
   return json(publicReminder(row, beijingToday(now)), 200, headers);
 }
 
@@ -1422,6 +1518,7 @@ async function deleteReminder(request, env, now, params) {
   await env.DB.prepare('DELETE FROM reminder_reads WHERE reminder_id = ?')
     .bind(params.id).run();
   await env.DB.prepare('DELETE FROM reminders WHERE id = ?').bind(params.id).run();
+  await auditLog(env, now, 'reminder_delete', `删除提醒「${existing.title}」`);
   return json({ ok: true }, 200, headers);
 }
 
@@ -1482,6 +1579,8 @@ async function setPresetEnabled(request, env, now, params, enable) {
     ).run();
     row = await env.DB.prepare('SELECT * FROM reminders WHERE id = ?')
       .bind(existing.id).first();
+    await auditLog(env, now, enable ? 'preset_enable' : 'preset_disable',
+      `${enable ? '启用' : '停用'}预置节日「${preset.title}」`);
   } else if (enable) {
     row = await insertReminder(env, {
       title: preset.title,
@@ -1497,6 +1596,7 @@ async function setPresetEnabled(request, env, now, params, enable) {
       advance_days: advanceDays === null ? 0 : advanceDays,
       enabled: 1,
     }, preset.key, now);
+    await auditLog(env, now, 'preset_enable', `启用预置节日「${preset.title}」`);
   } else {
     // 从未启用过就停用：幂等成功。
     return json({ ok: true, key: preset.key, enabled: false }, 200, headers);
@@ -1631,14 +1731,22 @@ async function deviceState(request, env, now, params, url) {
   // 当前有效未读：已发布、到发布时间、未过期、未读、未取消。
   // 预约到点/过期/已读/取消都会让集合变化，编辑让 updated_at 变化，
   // 因此签名自然随之改变，无需定时任务触发。
-  const active = rows.results.filter((row) => derivedStatus(row, now) === 'active');
-  const { today, active: reminders } = await activeReminders(env, now);
+  const { paused, paused_until: pausedUntil } = pauseState(settings, now);
+  // 暂停期间不下发消息与提醒（时钟/天气照常）；预约/过期照常流转，
+  // 恢复后未过期未读的继续显示。已读接口不受暂停影响。
+  const active = paused ? []
+    : rows.results.filter((row) => derivedStatus(row, now) === 'active');
+  const { today, active: reminders } = paused
+    ? { today: beijingToday(now), active: [] }
+    : await activeReminders(env, now);
   const signature = await sha256Base64Url(JSON.stringify({
     messages: active.map((row) => [row.id, row.pub_updated_at, row.message_updated_at]),
     // 提醒的 days_until/is_today 随北京时间日期变化，签名纳入今天，
     // 跨天必然 changed 一次；已读让提醒离开集合、编辑改 updated_at。
     beijing_date: dateStr(today),
     reminders: reminders.map((item) => [item.id, item.occurrence_date, item.updated_at]),
+    paused,
+    paused_until: pausedUntil,
     city_name: settings.city_name,
     latitude: settings.latitude,
     longitude: settings.longitude,
@@ -1665,15 +1773,436 @@ async function deviceState(request, env, now, params, url) {
       expires_at: row.expires_at,
     })),
     reminders: reminders.map(({ updated_at, ...item }) => item),
+    paused,
+    paused_until: pausedUntil,
     weather,
-    settings,
+    settings: {
+      city_name: settings.city_name,
+      latitude: settings.latitude,
+      longitude: settings.longitude,
+    },
     device: { id: device.id, name: device.name },
   });
 }
 
+// ---------- 三期：备份 / 恢复 / 日志 ----------
+
+const BACKUP_MAX_ROWS = 10000;
+
+async function selectAll(env, table) {
+  const rows = await env.DB.prepare(`SELECT * FROM ${table}`).all();
+  return rows.results;
+}
+
+// 备份导出：只含业务数据，不含密码哈希、会话、设备令牌哈希、
+// 配对码、天气缓存。devices 只导出名称/状态等展示字段，
+// 恢复后令牌失效、需重新配对。
+async function exportBackup(request, env, now) {
+  const { headers } = await requireAdmin(request, env, now);
+  const settings = await readSettings(env);
+  const { paused_until: pausedUntil } = pauseState(settings, now);
+  const devices = await selectAll(env, 'devices');
+  const backup = {
+    version: 1,
+    exported_at: now,
+    settings: {
+      city_name: settings.city_name,
+      latitude: settings.latitude,
+      longitude: settings.longitude,
+      paused_until: pausedUntil,
+    },
+    messages: await selectAll(env, 'messages'),
+    message_publications: await selectAll(env, 'message_publications'),
+    message_reads: await selectAll(env, 'message_reads'),
+    reminders: await selectAll(env, 'reminders'),
+    reminder_reads: await selectAll(env, 'reminder_reads'),
+    devices: devices.map((device) => ({
+      id: device.id,
+      name: device.name,
+      status: device.status,
+      created_at: device.created_at,
+      last_seen_at: device.last_seen_at ?? null,
+    })),
+  };
+  await auditLog(env, now, 'backup_export',
+    `导出备份（消息 ${backup.message_publications.length} 条、提醒 ${backup.reminders.length} 条）`);
+  const stamp = formatBeijingDateTime(now).replace(/[-: ]/g, '');
+  return new Response(JSON.stringify(backup, null, 2), {
+    status: 200,
+    headers: {
+      ...headers,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': `attachment; filename="ipad-clock-backup-${stamp.slice(0, 8)}-${stamp.slice(8)}.json"`,
+    },
+  });
+}
+
+function backupFail(message) {
+  fail(400, 'invalid_backup', `备份文件不合法：${message}`);
+}
+
+function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function checkId(value, field) {
+  if (typeof value !== 'string' || !value || value.length > 64) {
+    backupFail(`${field} 不合法`);
+  }
+  return value;
+}
+
+function checkEpoch(value, field, { nullable = false } = {}) {
+  if (value === null && nullable) return null;
+  if (!Number.isInteger(value) || value <= 0) backupFail(`${field} 不合法`);
+  return value;
+}
+
+function checkBool01(value, field) {
+  if (value === true || value === 1) return 1;
+  if (value === false || value === 0) return 0;
+  backupFail(`${field} 不合法`);
+  return 0;
+}
+
+function checkRows(body, field) {
+  const rows = body[field];
+  if (!Array.isArray(rows)) backupFail(`${field} 必须是数组`);
+  if (rows.length > BACKUP_MAX_ROWS) backupFail(`${field} 超过 ${BACKUP_MAX_ROWS} 条上限`);
+  for (const row of rows) {
+    if (!isPlainObject(row)) backupFail(`${field} 含非对象行`);
+  }
+  return rows;
+}
+
+function checkUniqueIds(rows, field) {
+  const ids = new Set();
+  for (const row of rows) {
+    checkId(row.id, `${field}.id`);
+    if (ids.has(row.id)) backupFail(`${field} 含重复 id`);
+    ids.add(row.id);
+  }
+  return ids;
+}
+
+// 完整校验备份并归一化为待写入行；任一不合法抛 400，调用方尚未动库。
+function validateBackup(body) {
+  if (body.version !== 1) backupFail('version 必须是 1');
+  if (!isPlainObject(body.settings)) backupFail('settings 缺失');
+  const rawSettings = body.settings;
+  const cityName = typeof rawSettings.city_name === 'string'
+    ? rawSettings.city_name.trim() : '';
+  if (!cityName || [...cityName].length > 50) backupFail('settings.city_name 不合法');
+  if (!isValidLatitude(rawSettings.latitude)) backupFail('settings.latitude 不合法');
+  if (!isValidLongitude(rawSettings.longitude)) backupFail('settings.longitude 不合法');
+  const settings = {
+    city_name: cityName,
+    latitude: rawSettings.latitude,
+    longitude: rawSettings.longitude,
+    paused_until: rawSettings.paused_until === undefined
+      ? null
+      : checkEpoch(rawSettings.paused_until, 'settings.paused_until', { nullable: true }),
+  };
+
+  const deviceRows = checkRows(body, 'devices');
+  const deviceIds = checkUniqueIds(deviceRows, 'devices');
+  const devices = deviceRows.map((row) => {
+    const name = typeof row.name === 'string' ? row.name.trim() : '';
+    if (!name || [...name].length > 50) backupFail('devices.name 不合法');
+    if (!['enabled', 'disabled'].includes(row.status)) backupFail('devices.status 不合法');
+    return {
+      id: row.id,
+      name,
+      status: row.status,
+      created_at: checkEpoch(row.created_at, 'devices.created_at'),
+      last_seen_at: checkEpoch(row.last_seen_at ?? null, 'devices.last_seen_at', { nullable: true }),
+    };
+  });
+  // 已读记录引用的 device_id 不在备份设备里时置空（不拒绝整份备份）：
+  // 设备恢复后本就要重新配对，旧引用无意义，但已读事实要保留。
+  const knownDeviceId = (value, field) => {
+    if (value === null || value === undefined) return null;
+    checkId(value, field);
+    return deviceIds.has(value) ? value : null;
+  };
+
+  const messageRows = checkRows(body, 'messages');
+  const messageIds = checkUniqueIds(messageRows, 'messages');
+  const messages = messageRows.map((row) => {
+    let content;
+    try {
+      content = parseMessageContent({
+        title: row.title, body: row.body, font_size: row.font_size,
+        color: row.color, align: row.align,
+        bold: checkBool01(row.bold, 'messages.bold') === 1,
+      });
+    } catch (error) {
+      backupFail(`messages 内容不合法（${error.message}）`);
+    }
+    return {
+      id: row.id, ...content, bold: content.bold ? 1 : 0,
+      created_at: checkEpoch(row.created_at, 'messages.created_at'),
+      updated_at: checkEpoch(row.updated_at, 'messages.updated_at'),
+      deleted_at: checkEpoch(row.deleted_at ?? null, 'messages.deleted_at', { nullable: true }),
+    };
+  });
+
+  const publicationRows = checkRows(body, 'message_publications');
+  const publicationIds = checkUniqueIds(publicationRows, 'message_publications');
+  const publications = publicationRows.map((row) => {
+    checkId(row.message_id, 'message_publications.message_id');
+    if (!messageIds.has(row.message_id)) backupFail('message_publications 引用了不存在的消息');
+    if (!['published', 'cancelled'].includes(row.status)) {
+      backupFail('message_publications.status 不合法');
+    }
+    const publishAt = checkEpoch(row.publish_at, 'message_publications.publish_at');
+    const expiresAt = checkEpoch(
+      row.expires_at ?? null, 'message_publications.expires_at', { nullable: true },
+    );
+    if (expiresAt !== null && expiresAt <= publishAt) {
+      backupFail('message_publications.expires_at 必须晚于 publish_at');
+    }
+    return {
+      id: row.id,
+      message_id: row.message_id,
+      status: row.status,
+      publish_at: publishAt,
+      expires_at: expiresAt,
+      created_at: checkEpoch(row.created_at, 'message_publications.created_at'),
+      updated_at: checkEpoch(row.updated_at, 'message_publications.updated_at'),
+      cancelled_at: checkEpoch(
+        row.cancelled_at ?? null, 'message_publications.cancelled_at', { nullable: true },
+      ),
+    };
+  });
+
+  const messageReadRows = checkRows(body, 'message_reads');
+  const seenPublications = new Set();
+  const messageReads = messageReadRows.map((row) => {
+    checkId(row.publication_id, 'message_reads.publication_id');
+    if (!publicationIds.has(row.publication_id)) backupFail('message_reads 引用了不存在的批次');
+    if (seenPublications.has(row.publication_id)) backupFail('message_reads 含重复批次');
+    seenPublications.add(row.publication_id);
+    return {
+      publication_id: row.publication_id,
+      read_at: checkEpoch(row.read_at, 'message_reads.read_at'),
+      device_id: knownDeviceId(row.device_id, 'message_reads.device_id'),
+    };
+  });
+
+  const reminderRows = checkRows(body, 'reminders');
+  const reminderIds = checkUniqueIds(reminderRows, 'reminders');
+  const presetKeys = new Set();
+  const reminders = reminderRows.map((row) => {
+    const presetKey = row.preset_key ?? null;
+    if (presetKey !== null) {
+      if (typeof presetKey !== 'string'
+        || !REMINDER_PRESETS.some((preset) => preset.key === presetKey)) {
+        backupFail('reminders.preset_key 不合法');
+      }
+      if (presetKeys.has(presetKey)) backupFail('reminders.preset_key 重复');
+      presetKeys.add(presetKey);
+    }
+    let fields;
+    try {
+      // 预置行允许 qingming/lunar_last_day：给 parseReminder 一个
+      // 伪 base 表示「保留原预置类型」，与编辑预置行同口径。
+      fields = parseReminder(row, presetKey
+        ? { preset_key: presetKey, calendar_type: row.calendar_type }
+        : null);
+    } catch (error) {
+      backupFail(`reminders 内容不合法（${error.message}）`);
+    }
+    return {
+      id: row.id, ...fields, preset_key: presetKey,
+      created_at: checkEpoch(row.created_at, 'reminders.created_at'),
+      updated_at: checkEpoch(row.updated_at, 'reminders.updated_at'),
+    };
+  });
+
+  const reminderReadRows = checkRows(body, 'reminder_reads');
+  const seenReminderReads = new Set();
+  const reminderReads = reminderReadRows.map((row) => {
+    checkId(row.reminder_id, 'reminder_reads.reminder_id');
+    if (!reminderIds.has(row.reminder_id)) backupFail('reminder_reads 引用了不存在的提醒');
+    const occurrenceDate = row.occurrence_date;
+    const match = typeof occurrenceDate === 'string'
+      && /^(\d{4})-(\d{2})-(\d{2})$/.exec(occurrenceDate);
+    if (!match) backupFail('reminder_reads.occurrence_date 不合法');
+    const [, y, m, d] = match.map(Number);
+    if (m < 1 || m > 12 || d < 1 || d > solarMonthDays(y, m)) {
+      backupFail('reminder_reads.occurrence_date 日期不合法');
+    }
+    const key = `${row.reminder_id}|${occurrenceDate}`;
+    if (seenReminderReads.has(key)) backupFail('reminder_reads 含重复记录');
+    seenReminderReads.add(key);
+    return {
+      reminder_id: row.reminder_id,
+      occurrence_date: occurrenceDate,
+      read_at: checkEpoch(row.read_at, 'reminder_reads.read_at'),
+      device_id: knownDeviceId(row.device_id, 'reminder_reads.device_id'),
+    };
+  });
+
+  return {
+    settings, devices, messages, publications, messageReads, reminders, reminderReads,
+  };
+}
+
+// 覆盖恢复：先完整校验（不合法不改任何数据），再用一个 D1 batch
+// 清空并重写业务表（batch 在 D1 上是事务，失败整体回滚）。
+// 管理员账号/会话/日志不动；设备令牌不备份，恢复后每台设备写入
+// 随机不可用 token_hash，旧令牌失效、需重新配对；配对码与天气
+// 缓存一并清空（城市可能已变，下个整点或手动刷新重新抓）。
+async function restoreBackup(request, env, now) {
+  requireCsrfHeader(request);
+  const { headers } = await requireAdmin(request, env, now);
+  const body = await parseJsonBody(request, RESTORE_MAX_BODY_BYTES);
+  const data = validateBackup(body);
+
+  const statements = [];
+  const add = (sql, ...bindings) => {
+    statements.push(env.DB.prepare(sql).bind(...bindings));
+  };
+  add('DELETE FROM message_reads');
+  add('DELETE FROM reminder_reads');
+  add('DELETE FROM message_publications');
+  add('DELETE FROM device_pairings');
+  add('DELETE FROM reminders');
+  add('DELETE FROM messages');
+  add('DELETE FROM devices');
+  add('DELETE FROM settings');
+  add('DELETE FROM weather_cache');
+
+  for (const device of data.devices) {
+    // 随机哈希占位：与任何真实令牌都不对应，旧设备令牌必然失效。
+    const deadHash = await sha256Base64Url(randomToken());
+    add(
+      'INSERT INTO devices (id, name, token_hash, status, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)',
+      device.id, device.name, deadHash, device.status,
+      device.created_at, device.last_seen_at,
+    );
+  }
+  for (const message of data.messages) {
+    add(
+      'INSERT INTO messages (id, title, body, font_size, color, align, bold, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      message.id, message.title, message.body, message.font_size, message.color,
+      message.align, message.bold, message.created_at, message.updated_at,
+      message.deleted_at,
+    );
+  }
+  for (const publication of data.publications) {
+    add(
+      'INSERT INTO message_publications (id, message_id, status, publish_at, expires_at, created_at, updated_at, cancelled_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      publication.id, publication.message_id, publication.status,
+      publication.publish_at, publication.expires_at, publication.created_at,
+      publication.updated_at, publication.cancelled_at,
+    );
+  }
+  for (const read of data.messageReads) {
+    add(
+      'INSERT INTO message_reads (publication_id, read_at, device_id) VALUES (?, ?, ?)',
+      read.publication_id, read.read_at, read.device_id,
+    );
+  }
+  for (const reminder of data.reminders) {
+    add(
+      `INSERT INTO reminders (id, title, kind, calendar_type, month, day, is_leap_month,
+        nth, weekday, once_date, start_year, advance_days, preset_key, enabled,
+        created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      reminder.id, reminder.title, reminder.kind, reminder.calendar_type,
+      reminder.month, reminder.day, reminder.is_leap_month, reminder.nth,
+      reminder.weekday, reminder.once_date, reminder.start_year,
+      reminder.advance_days, reminder.preset_key, reminder.enabled,
+      reminder.created_at, reminder.updated_at,
+    );
+  }
+  for (const read of data.reminderReads) {
+    add(
+      'INSERT INTO reminder_reads (reminder_id, occurrence_date, read_at, device_id) VALUES (?, ?, ?, ?)',
+      read.reminder_id, read.occurrence_date, read.read_at, read.device_id,
+    );
+  }
+  for (const [key, value] of Object.entries(data.settings)) {
+    add(
+      'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
+      key, JSON.stringify(value), now,
+    );
+  }
+
+  if (typeof env.DB.batch === 'function') {
+    await env.DB.batch(statements);
+  } else {
+    for (const statement of statements) await statement.run();
+  }
+  const counts = {
+    messages: data.publications.length,
+    reminders: data.reminders.length,
+    devices: data.devices.length,
+  };
+  await auditLog(env, now, 'restore',
+    `覆盖恢复备份（消息 ${counts.messages} 条、提醒 ${counts.reminders} 条、设备 ${counts.devices} 台）`);
+  return json({ ok: true, counts }, 200, headers);
+}
+
+// 日志分页：倒序（created_at、id），cursor 同消息列表编码。
+// 家庭规模应用层过滤分页；日志量大到影响性能时再下推 SQL。
+async function listLogs(request, env, now, params, url) {
+  const { headers } = await requireAdmin(request, env, now);
+  const type = url.searchParams.get('type');
+  if (type !== null && !AUDIT_LOG_TYPES.includes(type)) {
+    fail(400, 'invalid_field', 'type 不合法');
+  }
+  let limit = 50;
+  const rawLimit = url.searchParams.get('limit');
+  if (rawLimit !== null) {
+    limit = Number(rawLimit);
+    if (!Number.isInteger(limit) || limit <= 0) fail(400, 'invalid_field', 'limit 不合法');
+    limit = Math.min(limit, 100);
+  }
+  const cursorRaw = url.searchParams.get('cursor');
+  const cursor = cursorRaw ? decodeCursor(cursorRaw) : null;
+
+  const rows = type
+    ? await env.DB.prepare(
+      'SELECT * FROM audit_logs WHERE type = ? ORDER BY created_at DESC',
+    ).bind(type).all()
+    : await env.DB.prepare(
+      'SELECT * FROM audit_logs ORDER BY created_at DESC',
+    ).all();
+  let items = [...rows.results].sort(
+    (a, b) => b.created_at - a.created_at || b.id - a.id,
+  );
+  if (cursor) {
+    items = items.filter((row) => row.created_at < cursor.createdAt
+      || (row.created_at === cursor.createdAt && Number(row.id) < Number(cursor.id)));
+  }
+  const page = items.slice(0, limit);
+  return json({
+    logs: page.map((row) => ({
+      id: row.id, created_at: row.created_at, type: row.type, detail: row.detail,
+    })),
+    next_cursor: items.length > limit ? encodeCursor(page[page.length - 1]) : null,
+  }, 200, headers);
+}
+
+// 每小时清理：日志保留 1 年、过期会话、过期配对码、
+// 登录尝试记录保留 30 天。导出供测试直接调用。
+export async function cleanupExpired(env, now = Date.now()) {
+  await env.DB.prepare('DELETE FROM audit_logs WHERE created_at < ?')
+    .bind(now - 365 * DAY_MS).run();
+  await env.DB.prepare('DELETE FROM admin_sessions WHERE expires_at <= ?')
+    .bind(now).run();
+  await env.DB.prepare('DELETE FROM device_pairings WHERE expires_at <= ?')
+    .bind(now).run();
+  await env.DB.prepare('DELETE FROM login_attempts WHERE created_at < ?')
+    .bind(now - 30 * DAY_MS).run();
+}
+
 async function health(request, env, now) {
   await env.DB.prepare('SELECT 1 AS ok').first();
-  return json({ ok: true, server_time: now, version: 'reminders' });
+  return json({ ok: true, server_time: now, version: 'phase3' });
 }
 
 // ---------- 路由与 CORS ----------
@@ -1688,6 +2217,11 @@ const routes = [
   ['POST', /^\/api\/admin\/change-password$/, changePassword],
   ['GET', /^\/api\/admin\/settings$/, getSettings],
   ['PUT', /^\/api\/admin\/settings$/, putSettings],
+  ['POST', /^\/api\/admin\/pause$/, pauseDisplay],
+  ['POST', /^\/api\/admin\/resume$/, resumeDisplay],
+  ['GET', /^\/api\/admin\/backup$/, exportBackup],
+  ['POST', /^\/api\/admin\/restore$/, restoreBackup],
+  ['GET', /^\/api\/admin\/logs$/, listLogs],
   ['GET', /^\/api\/admin\/cities$/, searchCities],
   ['GET', /^\/api\/admin\/weather$/, getWeather],
   ['POST', /^\/api\/admin\/weather\/refresh$/, refreshWeatherEndpoint],
@@ -1791,10 +2325,16 @@ export async function handleRequest(request, env, nowOverride = null) {
 // cron 每小时抓天气（wrangler.toml [triggers]）。失败只记日志，
 // refreshWeather 已保留旧缓存并记录 status/error，不让定时任务报错刷屏。
 export async function scheduled(event, env, ctx) {
+  const now = Date.now();
   try {
-    await refreshWeather(env, Date.now());
+    await refreshWeather(env, now);
   } catch (error) {
     console.error('scheduled weather refresh failed:', error.message);
+  }
+  try {
+    await cleanupExpired(env, now);
+  } catch (error) {
+    console.error('scheduled cleanup failed:', error.message);
   }
 }
 

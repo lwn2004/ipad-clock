@@ -788,14 +788,20 @@ describe('weather (m5)', () => {
   test('settings default Guangzhou trio, write/read lat-lon with validation', async () => {
     const cookie = await bootstrapAndLogin();
     const initial = await call('GET', '/api/admin/settings', { cookie });
-    assert.deepEqual(initial.data, { city_name: '广州', latitude: 23.1291, longitude: 113.2644 });
+    assert.deepEqual(initial.data, {
+      city_name: '广州', latitude: 23.1291, longitude: 113.2644,
+      paused_until: null, paused: false,
+    });
 
     const put = await call('PUT', '/api/admin/settings', {
       cookie, headers: csrf,
       body: { city_name: '深圳', latitude: 22.5455, longitude: 114.0683 },
     });
     assert.equal(put.status, 200);
-    assert.deepEqual(put.data, { city_name: '深圳', latitude: 22.5455, longitude: 114.0683 });
+    assert.deepEqual(put.data, {
+      city_name: '深圳', latitude: 22.5455, longitude: 114.0683,
+      paused_until: null, paused: false,
+    });
     const reread = await call('GET', '/api/admin/settings', { cookie });
     assert.deepEqual(reread.data, put.data);
 
@@ -1289,5 +1295,376 @@ describe('reminders (phase 2)', () => {
       'POST', '/api/admin/reminders/presets/christmas/disable',
       { cookie, headers: csrf, now },
     )).status, 200);
+  });
+});
+
+describe('pause, backup, logs (phase 3)', () => {
+  const csrf = { 'X-Requested-With': 'fetch' };
+  const bj = (y, m, d, h = 4) => Date.UTC(y, m - 1, d, h, 0, 0);
+
+  async function loginAt(now) {
+    const boot = await call('POST', '/api/admin/bootstrap', {
+      body: { password: PASSWORD },
+      headers: { 'X-Setup-Token': SETUP_TOKEN },
+      now,
+    });
+    assert.equal(boot.status, 201);
+    const login = await call('POST', '/api/admin/login', {
+      body: { username: 'admin', password: PASSWORD }, now,
+    });
+    assert.equal(login.status, 200);
+    return sessionCookieFrom(login);
+  }
+
+  async function pairDeviceAt(cookie, now) {
+    const pairing = await call('POST', '/api/device/pairings', { body: {}, now });
+    assert.equal(pairing.status, 201);
+    await call('POST', '/api/admin/devices/claim', {
+      cookie, headers: csrf, now,
+      body: { code: pairing.data.code, device_name: '客厅 iPad' },
+    });
+    const status = await call(
+      'GET', `/api/device/pairings/${pairing.data.pairing_id}`,
+      { headers: { 'X-Provisional-Secret': pairing.data.provisional_secret }, now },
+    );
+    assert.equal(status.data.status, 'claimed');
+    return status.data.device_token;
+  }
+
+  const stateAt = (token, now, since) => call(
+    'GET',
+    since ? `/api/device/state?since=${encodeURIComponent(since)}` : '/api/device/state',
+    { headers: { Authorization: `Bearer ${token}` }, now },
+  );
+
+  test('pause hides messages/reminders, signature changes, read still works, expiry auto-resumes', async () => {
+    const now = bj(2026, 12, 16);
+    const cookie = await loginAt(now);
+    const token = await pairDeviceAt(cookie, now);
+    const msg = await call('POST', '/api/admin/messages', {
+      cookie, headers: csrf, now, body: { title: '暂停测试' },
+    });
+    assert.equal(msg.status, 201);
+    const reminder = await call('POST', '/api/admin/reminders', {
+      cookie, headers: csrf, now,
+      body: { title: '今天提醒', calendar_type: 'once', once_date: '2026-12-16' },
+    });
+    assert.equal(reminder.status, 201);
+
+    const before = await stateAt(token, now);
+    assert.equal(before.data.paused, false);
+    assert.equal(before.data.messages.length, 1);
+    assert.equal(before.data.reminders.length, 1);
+
+    // 恢复时间必须是未来
+    assert.equal((await call('POST', '/api/admin/pause', {
+      cookie, headers: csrf, now, body: { until: now - 1000 },
+    })).status, 400);
+    assert.equal((await call('POST', '/api/admin/pause', {
+      cookie, headers: csrf, now, body: { until: 'tomorrow' },
+    })).status, 400);
+
+    const until = now + 60 * 60 * 1000;
+    const paused = await call('POST', '/api/admin/pause', {
+      cookie, headers: csrf, now, body: { until },
+    });
+    assert.deepEqual(paused.data, { paused: true, paused_until: until });
+    const settings = await call('GET', '/api/admin/settings', { cookie, now });
+    assert.equal(settings.data.paused, true);
+    assert.equal(settings.data.paused_until, until);
+
+    const during = await stateAt(token, now, before.data.signature);
+    assert.equal(during.data.changed, true);
+    assert.equal(during.data.paused, true);
+    assert.equal(during.data.paused_until, until);
+    assert.deepEqual(during.data.messages, []);
+    assert.deepEqual(during.data.reminders, []);
+    assert.ok('weather' in during.data);
+
+    // 暂停期间已读仍可执行
+    const read = await call(
+      'POST', `/api/device/messages/${msg.data.publication.id}/read`,
+      { headers: { Authorization: `Bearer ${token}` }, now },
+    );
+    assert.equal(read.status, 200);
+
+    // 到期自动恢复：消息已读不再显示，提醒回来
+    const after = await stateAt(token, until + 1000, during.data.signature);
+    assert.equal(after.data.changed, true);
+    assert.equal(after.data.paused, false);
+    assert.equal(after.data.paused_until, null);
+    assert.deepEqual(after.data.messages, []);
+    assert.equal(after.data.reminders.length, 1);
+
+    // 无限期暂停 + 手动恢复
+    const indefinite = await call('POST', '/api/admin/pause', {
+      cookie, headers: csrf, now, body: { until: null },
+    });
+    assert.equal(indefinite.data.paused, true);
+    assert.ok(indefinite.data.paused_until > now + 365 * 24 * 3600 * 1000);
+    const resumed = await call('POST', '/api/admin/resume', {
+      cookie, headers: csrf, now, body: {},
+    });
+    assert.deepEqual(resumed.data, { paused: false, paused_until: null });
+    const finalState = await stateAt(token, now);
+    assert.equal(finalState.data.paused, false);
+    assert.equal(finalState.data.reminders.length, 1);
+  });
+
+  test('backup export has no sensitive fields; restore round-trip; device token invalidated', async () => {
+    const now = bj(2026, 12, 16);
+    const cookie = await loginAt(now);
+    const token = await pairDeviceAt(cookie, now);
+    await call('PUT', '/api/admin/settings', {
+      cookie, headers: csrf, now,
+      body: { city_name: '深圳', latitude: 22.5455, longitude: 114.0683 },
+    });
+    const msg = await call('POST', '/api/admin/messages', {
+      cookie, headers: csrf, now, body: { title: '备份消息', body: '正文' },
+    });
+    await call('POST', '/api/admin/reminders/presets/spring_festival/enable', {
+      cookie, headers: csrf, now, body: { advance_days: 3 },
+    });
+    const reminder = await call('POST', '/api/admin/reminders', {
+      cookie, headers: csrf, now,
+      body: {
+        title: '妈妈生日', kind: 'birthday', calendar_type: 'lunar_yearly',
+        month: 8, day: 15, start_year: 1960, advance_days: 7,
+      },
+    });
+    assert.equal(reminder.status, 201);
+
+    const exported = await call('GET', '/api/admin/backup', { cookie, now });
+    assert.equal(exported.status, 200);
+    assert.match(exported.headers.get('Content-Disposition'), /attachment; filename="ipad-clock-backup-\d{8}-\d{4}\.json"/);
+    const backup = exported.data;
+    assert.equal(backup.version, 1);
+    assert.equal(backup.settings.city_name, '深圳');
+    assert.equal(backup.message_publications.length, 1);
+    assert.equal(backup.reminders.length, 2);
+    assert.equal(backup.devices.length, 1);
+    assert.deepEqual(Object.keys(backup.devices[0]).sort(),
+      ['created_at', 'id', 'last_seen_at', 'name', 'status']);
+    const serialized = JSON.stringify(backup);
+    for (const secret of ['token_hash', 'password_hash', 'password_salt', 'provisional_secret', SETUP_TOKEN]) {
+      assert.ok(!serialized.includes(secret), `backup must not contain ${secret}`);
+    }
+
+    // 改动数据后恢复，数据应回来
+    await call('DELETE', `/api/admin/reminders/${reminder.data.id}`, {
+      cookie, headers: csrf, now,
+    });
+    await call('POST', `/api/admin/messages/${msg.data.publication.id}/cancel`, {
+      cookie, headers: csrf, now, body: {},
+    });
+    await call('POST', '/api/admin/messages', {
+      cookie, headers: csrf, now, body: { title: '恢复前的新消息' },
+    });
+    await call('PUT', '/api/admin/settings', {
+      cookie, headers: csrf, now,
+      body: { city_name: '北京', latitude: 39.9, longitude: 116.4 },
+    });
+
+    const restored = await call('POST', '/api/admin/restore', {
+      cookie, headers: csrf, now, body: backup,
+    });
+    assert.equal(restored.status, 200, JSON.stringify(restored.data));
+    assert.deepEqual(restored.data.counts, { messages: 1, reminders: 2, devices: 1 });
+
+    const messages = await call('GET', '/api/admin/messages', { cookie, now });
+    assert.equal(messages.data.publications.length, 1);
+    assert.equal(messages.data.publications[0].title, '备份消息');
+    assert.equal(messages.data.publications[0].status, 'active');
+    const reminders = await call('GET', '/api/admin/reminders', { cookie, now });
+    assert.equal(reminders.data.reminders.length, 2);
+    const settings = await call('GET', '/api/admin/settings', { cookie, now });
+    assert.equal(settings.data.city_name, '深圳');
+    // 管理员会话不受恢复影响；旧设备令牌失效
+    assert.equal((await call('GET', '/api/admin/me', { cookie, now })).status, 200);
+    assert.equal((await stateAt(token, now)).status, 401);
+    const devices = await call('GET', '/api/admin/devices', { cookie, now });
+    assert.equal(devices.data.devices.length, 1);
+    assert.equal(devices.data.devices[0].name, '客厅 iPad');
+  });
+
+  test('invalid backup rejected and existing data untouched', async () => {
+    const now = bj(2026, 12, 16);
+    const cookie = await loginAt(now);
+    await call('POST', '/api/admin/messages', {
+      cookie, headers: csrf, now, body: { title: '原有消息' },
+    });
+    const exported = await call('GET', '/api/admin/backup', { cookie, now });
+    const good = exported.data;
+
+    const variants = [
+      { ...good, version: 2 },
+      { ...good, messages: null },
+      { ...good, settings: { ...good.settings, latitude: 999 } },
+      {
+        ...good,
+        message_publications: good.message_publications.map(
+          (row) => ({ ...row, message_id: 'missing' }),
+        ),
+      },
+      {
+        ...good,
+        reminders: [
+          ...good.reminders,
+          {
+            id: 'r1', title: '春节', kind: 'festival', calendar_type: 'lunar_yearly',
+            month: 1, day: 1, is_leap_month: 0, nth: null, weekday: null,
+            once_date: null, start_year: null, advance_days: 0,
+            preset_key: 'spring_festival', enabled: 1,
+            created_at: now, updated_at: now,
+          },
+          {
+            id: 'r2', title: '春节2', kind: 'festival', calendar_type: 'lunar_yearly',
+            month: 1, day: 1, is_leap_month: 0, nth: null, weekday: null,
+            once_date: null, start_year: null, advance_days: 0,
+            preset_key: 'spring_festival', enabled: 1,
+            created_at: now, updated_at: now,
+          },
+        ],
+      },
+      { ...good, messages: Array.from({ length: 10001 }, (_, i) => ({ id: `m${i}` })) },
+      { version: 1 },
+    ];
+    for (const body of variants) {
+      const res = await call('POST', '/api/admin/restore', {
+        cookie, headers: csrf, now, body,
+      });
+      assert.equal(res.status, 400, JSON.stringify(res.data));
+      assert.equal(res.data.error.code, 'invalid_backup');
+    }
+    const messages = await call('GET', '/api/admin/messages', { cookie, now });
+    assert.equal(messages.data.publications.length, 1);
+    assert.equal(messages.data.publications[0].title, '原有消息');
+  });
+
+  test('audit logs record actions, filter and paginate', async () => {
+    const now = bj(2026, 12, 16);
+    const cookie = await loginAt(now);
+    // 登录失败
+    await call('POST', '/api/admin/login', {
+      body: { username: 'admin', password: 'wrong-password' }, now,
+    });
+    const token = await pairDeviceAt(cookie, now);
+    assert.ok(token);
+    const devices = await call('GET', '/api/admin/devices', { cookie, now });
+    const deviceId = devices.data.devices[0].id;
+    await call('POST', `/api/admin/devices/${deviceId}/disable`, { cookie, headers: csrf, now, body: {} });
+    await call('POST', `/api/admin/devices/${deviceId}/enable`, { cookie, headers: csrf, now, body: {} });
+
+    const msg = await call('POST', '/api/admin/messages', {
+      cookie, headers: csrf, now, body: { title: '日志消息' },
+    });
+    const pubId = msg.data.publication.id;
+    await call('PATCH', `/api/admin/messages/${pubId}`, {
+      cookie, headers: csrf, now, body: { title: '日志消息改' },
+    });
+    await call('POST', `/api/admin/messages/${pubId}/republish`, {
+      cookie, headers: csrf, now, body: {},
+    });
+    await call('POST', `/api/admin/messages/${pubId}/cancel`, {
+      cookie, headers: csrf, now, body: {},
+    });
+
+    const reminder = await call('POST', '/api/admin/reminders', {
+      cookie, headers: csrf, now,
+      body: { title: '日志提醒', calendar_type: 'solar_yearly', month: 1, day: 1 },
+    });
+    await call('PATCH', `/api/admin/reminders/${reminder.data.id}`, {
+      cookie, headers: csrf, now, body: { advance_days: 5 },
+    });
+    await call('DELETE', `/api/admin/reminders/${reminder.data.id}`, {
+      cookie, headers: csrf, now,
+    });
+    await call('POST', '/api/admin/reminders/presets/christmas/enable', {
+      cookie, headers: csrf, now, body: {},
+    });
+    await call('POST', '/api/admin/reminders/presets/christmas/disable', {
+      cookie, headers: csrf, now, body: {},
+    });
+
+    await call('PUT', '/api/admin/settings', {
+      cookie, headers: csrf, now,
+      body: { city_name: '深圳', latitude: 22.5455, longitude: 114.0683 },
+    });
+    await call('POST', '/api/admin/pause', { cookie, headers: csrf, now, body: {} });
+    await call('POST', '/api/admin/resume', { cookie, headers: csrf, now, body: {} });
+    const exported = await call('GET', '/api/admin/backup', { cookie, now });
+    await call('POST', '/api/admin/restore', {
+      cookie, headers: csrf, now, body: exported.data,
+    });
+    await call('POST', '/api/admin/change-password', {
+      cookie, headers: csrf, now,
+      body: { current_password: PASSWORD, new_password: 'new-password-123' },
+    });
+    env.WEATHER_FETCH = async () => ({ ok: false, status: 503, json: async () => ({}) });
+    await assert.rejects(() => refreshWeather(env, now));
+
+    const logs = await call('GET', '/api/admin/logs?limit=100', { cookie, now });
+    assert.equal(logs.status, 200);
+    const types = new Set(logs.data.logs.map((log) => log.type));
+    for (const type of [
+      'login_success', 'login_failure', 'password_change',
+      'message_create', 'message_update', 'message_cancel', 'message_republish',
+      'reminder_create', 'reminder_update', 'reminder_delete',
+      'preset_enable', 'preset_disable',
+      'device_claim', 'device_disable', 'device_enable',
+      'settings_update', 'pause', 'resume',
+      'backup_export', 'restore', 'weather_refresh_failed',
+    ]) {
+      assert.ok(types.has(type), `missing log type ${type}`);
+    }
+    // 详情不含密码
+    assert.ok(!JSON.stringify(logs.data).includes(PASSWORD));
+    assert.ok(!JSON.stringify(logs.data).includes('new-password-123'));
+
+    // 类型筛选 + 分页
+    const filtered = await call('GET', '/api/admin/logs?type=pause', { cookie, now });
+    assert.ok(filtered.data.logs.length >= 1);
+    assert.ok(filtered.data.logs.every((log) => log.type === 'pause'));
+    assert.equal((await call('GET', '/api/admin/logs?type=nope', { cookie, now })).status, 400);
+
+    const page1 = await call('GET', '/api/admin/logs?limit=2', { cookie, now });
+    assert.equal(page1.data.logs.length, 2);
+    assert.ok(page1.data.next_cursor);
+    const page2 = await call(
+      'GET', `/api/admin/logs?limit=2&cursor=${encodeURIComponent(page1.data.next_cursor)}`,
+      { cookie, now },
+    );
+    assert.equal(page2.data.logs.length, 2);
+    const ids = new Set([...page1.data.logs, ...page2.data.logs].map((log) => log.id));
+    assert.equal(ids.size, 4);
+    // 倒序：id 递减（同毫秒内）
+    assert.ok(page1.data.logs[0].id > page1.data.logs[1].id);
+  });
+
+  test('cleanup deletes expired logs, sessions, pairings, attempts', async () => {
+    const now = bj(2026, 12, 16);
+    const day = 24 * 3600 * 1000;
+    env.DB.table('audit_logs').push(
+      { id: 1, created_at: now - 366 * day, type: 'pause', detail: '旧' },
+      { id: 2, created_at: now - 364 * day, type: 'pause', detail: '新' },
+    );
+    env.DB.table('admin_sessions').push(
+      { token_hash: 'old', admin_id: 1, created_at: now - 8 * day, expires_at: now - 1, last_seen_at: now - 8 * day },
+      { token_hash: 'new', admin_id: 1, created_at: now, expires_at: now + day, last_seen_at: now },
+    );
+    env.DB.table('device_pairings').push(
+      { id: 'p1', code: 'OLDCODE1', status: 'pending', created_at: now - day, expires_at: now - 1 },
+      { id: 'p2', code: 'NEWCODE2', status: 'pending', created_at: now, expires_at: now + day },
+    );
+    env.DB.table('login_attempts').push(
+      { id: 1, kind: 'login', ip: '1.2.3.4', username: 'admin', success: 0, created_at: now - 31 * day },
+      { id: 2, kind: 'login', ip: '1.2.3.4', username: 'admin', success: 1, created_at: now - 29 * day },
+    );
+    const { cleanupExpired } = await import('../src/index.js');
+    await cleanupExpired(env, now);
+    assert.deepEqual(env.DB.table('audit_logs').map((r) => r.id), [2]);
+    assert.deepEqual(env.DB.table('admin_sessions').map((r) => r.token_hash), ['new']);
+    assert.deepEqual(env.DB.table('device_pairings').map((r) => r.id), ['p2']);
+    assert.deepEqual(env.DB.table('login_attempts').map((r) => r.id), [2]);
   });
 });
