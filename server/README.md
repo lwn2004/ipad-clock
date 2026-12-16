@@ -7,6 +7,8 @@ Cloudflare Worker + D1，纯 JS ES modules、零运行时依赖。
 （申请 → 管理员认领 → 设备一次性领取令牌）、设备列表/禁用/启用、
 消息发布/预约/过期/取消/重新发布/已读、设备状态轮询与状态签名。
 天气数据 M5 接入（state 里 weather 暂为 null）。
+后台管理界面在 `admin/`（Vue 3），构建产物由本 Worker 静态资源托管，
+打开 `https://clock.linwn.net/` 即后台。
 
 ## 本地开发
 
@@ -39,7 +41,8 @@ SETUP_TOKEN=本地随便填一个长随机串
 前置：`linwn.net` 的 zone 在同一个 Cloudflare 账号下。
 
 ```bash
-cd server
+cd admin && npm install && npm run build   # 先构建后台，产物 admin/dist
+cd ../server
 npx wrangler login
 # D1 数据库 ipad-clock-db 已创建、database_id 已填入 wrangler.toml，
 # 迁移 0001 已于 2026-12-16 应用到远程库；新环境才需要：
@@ -65,7 +68,8 @@ curl https://clock.linwn.net/api/health
 ## 首次创建管理员（bootstrap）
 
 用户名固定 `admin`，密码自己设（至少 8 位）。只能成功一次，
-已有管理员后接口返回 409。
+已有管理员后接口返回 409。推荐直接打开后台首页，首次设置页会引导
+输入 SETUP_TOKEN 与密码；也可以用下面的 curl。
 
 ```bash
 curl -X POST https://clock.linwn.net/api/admin/bootstrap \
@@ -105,11 +109,14 @@ npx wrangler secret put SETUP_TOKEN
 | 方法 | 路径 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/api/health` | 无 | 健康检查（含 D1 连通） |
+| GET | `/api/admin/bootstrap-status` | 无 | 是否已创建管理员（只回布尔） |
 | POST | `/api/admin/bootstrap` | `X-Setup-Token` 头 | 首次创建 admin |
 | POST | `/api/admin/login` | 无 | 登录，5 次失败按 IP+用户名锁 15 分钟 |
 | POST | `/api/admin/logout` | 会话 Cookie + `X-Requested-With` | 登出 |
 | GET | `/api/admin/me` | 会话 Cookie | 当前管理员 |
 | POST | `/api/admin/change-password` | 会话 + CSRF 头 | 改密码，撤销其他会话 |
+| GET | `/api/admin/settings` | 会话 | 读设置（city_name） |
+| PUT | `/api/admin/settings` | 会话 + CSRF 头 | 写 city_name（≤50 字） |
 | POST | `/api/admin/devices/claim` | 会话 + CSRF 头 | 输入配对码 + 设备名认领 |
 | GET | `/api/admin/devices` | 会话 | 设备列表（含在线状态） |
 | POST | `/api/admin/devices/:id/disable` | 会话 + CSRF 头 | 禁用设备 |
