@@ -37,6 +37,27 @@ function parseValue(token, bindings, cursor) {
 function parseWhere(where, bindings, cursor) {
   if (!where) return () => true;
   const conditions = where.split(/\s+AND\s+/i).map((part) => {
+    // 行值比较（日志 cursor 分页）：(created_at, id) < (?, ?)
+    const rowValue = /^\(\s*(\w+)\s*,\s*(\w+)\s*\)\s*(<=|>=|<|>)\s*\(\s*\?\s*,\s*\?\s*\)$/
+      .exec(part.trim());
+    if (rowValue) {
+      const [, colA, colB, op] = rowValue;
+      const valueA = parseValue('?', bindings, cursor);
+      const valueB = parseValue('?', bindings, cursor);
+      return (row) => {
+        const a = row[colA] ?? null;
+        const b = row[colB] ?? null;
+        const cmp = a === valueA ? (b === valueB ? 0 : (b < valueB ? -1 : 1))
+          : (a < valueA ? -1 : 1);
+        switch (op) {
+          case '<': return cmp < 0;
+          case '<=': return cmp <= 0;
+          case '>': return cmp > 0;
+          case '>=': return cmp >= 0;
+          default: return false;
+        }
+      };
+    }
     const match = /^(\w+)\s*(=|<>|>=|<=|>|<|IS)\s*(.+)$/i.exec(part.trim());
     if (!match) throw new Error(`fake-d1: unsupported WHERE: ${part}`);
     const [, column, op, rawValue] = match;
@@ -181,17 +202,31 @@ class FakeStatement {
       return { rows, changes: 0 };
     }
 
-    match = /^SELECT (.+?) FROM (\w+)(?: WHERE (.+?))?(?: ORDER BY (\w+) (DESC|ASC))?(?: LIMIT (\d+))?$/i.exec(sql);
+    match = /^SELECT (.+?) FROM (\w+)(?: WHERE (.+?))?(?: ORDER BY (.+?))?(?: LIMIT (\?|\d+))?$/i.exec(sql);
     if (match) {
-      const [, , table, where, orderColumn, orderDirection, limit] = match;
+      const [, , table, where, orderBy, limit] = match;
       const predicate = parseWhere(where, bindings, cursor);
       let rows = this.db.table(table).filter(predicate);
-      if (orderColumn) {
-        rows = [...rows].sort((a, b) => (orderDirection === 'DESC'
-          ? b[orderColumn] - a[orderColumn]
-          : a[orderColumn] - b[orderColumn]));
+      if (orderBy) {
+        const keys = orderBy.split(',').map((part) => {
+          const key = /^(\w+)\s+(DESC|ASC)$/i.exec(part.trim());
+          if (!key) throw new Error(`fake-d1: unsupported ORDER BY: ${part}`);
+          return { column: key[1], desc: key[2].toUpperCase() === 'DESC' };
+        });
+        rows = [...rows].sort((a, b) => {
+          for (const { column, desc } of keys) {
+            const av = a[column] ?? null;
+            const bv = b[column] ?? null;
+            if (av === bv) continue;
+            if (av === null) return desc ? 1 : -1;
+            if (bv === null) return desc ? -1 : 1;
+            const cmp = av < bv ? -1 : 1;
+            return desc ? -cmp : cmp;
+          }
+          return 0;
+        });
       }
-      if (limit) rows = rows.slice(0, Number(limit));
+      if (limit) rows = rows.slice(0, parseValue(limit, bindings, cursor));
       return { rows: rows.map((row) => ({ ...row })), changes: 0 };
     }
 
@@ -258,11 +293,16 @@ export class FakeD1 {
   }
 
   // 模拟 D1 batch 事务：任一语句失败整体回滚到调用前快照。
+  // 返回与真实 D1 一致：每条 { results, success, meta }，
+  // SELECT 的结果行在 results 里（备份导出快照靠这个）。
   async batch(statements) {
     const snapshot = JSON.parse(JSON.stringify(this.tables));
     try {
       const results = [];
-      for (const statement of statements) results.push(await statement.run());
+      for (const statement of statements) {
+        const { rows, changes } = statement.execute();
+        results.push({ results: rows, success: true, meta: { changes } });
+      }
       return results;
     } catch (error) {
       this.tables = snapshot;

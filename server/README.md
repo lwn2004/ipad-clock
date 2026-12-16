@@ -240,16 +240,25 @@ npx wrangler secret put SETUP_TOKEN
 - 备份结构 `{version:1, exported_at, settings, messages,
   message_publications, message_reads, reminders, reminder_reads,
   devices}`；devices 只含 id/name/status/created_at/last_seen_at。
+  导出用一个 D1 batch 取 7 张表一致快照。导出自检：超过恢复上限
+  （5MB 或任一表 >10000 行）时仍可下载，但响应带
+  `X-Backup-Warning` 头且日志注明警告，恢复时可能被拒绝。
   恢复先完整校验（version、字段、引用完整性、各表 ≤10000 行、
-  preset_key 唯一且为已知预置），不合法 400 `invalid_backup` 且
-  不改现有数据；合法后一个 D1 batch 清空重写业务表（事务回滚）。
+  preset_key 唯一且为已知预置、预置行日期规则与预置定义一致），
+  不合法 400 `invalid_backup` 且不改现有数据；合法后一个 D1 batch
+  清空重写业务表（事务回滚）。预置提醒 PATCH 同样不许改日期规则
+  （标题/提前天数等可改）。
   已读记录引用不存在的 device_id 时置空保留已读事实。
   管理员账号/会话/日志不动；设备写入随机不可用 token_hash，
-  旧令牌失效需重新配对；配对码与天气缓存一并清空。
+  旧令牌失效需重新配对；配对码与天气缓存一并清空。天气抓取在途
+  时城市被改（恢复/换城），旧城市结果丢弃不写回缓存。
 - 操作日志 `audit_logs`：登录成功/失败、改密码、消息与提醒增删改、
   预置开关、设备配对/禁用/启用、设置变更、暂停/恢复、备份导出/
   恢复、天气抓取失败。detail 为中文简述，不含密码令牌；
-  写日志失败不阻塞主流程。保留 1 年。
+  写日志失败不阻塞主流程。保留 1 年。日志接口分页下推 SQL
+  （类型筛选 + 行值 cursor + LIMIT）；`login_failure` 审计按 IP
+  限流（10 分钟最多 20 条，防轮换用户名刷爆），`login_attempts`
+  原始记录照常保留取证。
 - 每小时 cron 顺带清理：日志 >1 年、过期会话、过期配对码、
   登录尝试记录 >30 天。
 - 部署顺序：先应用迁移 `0003_logs.sql` 再部署新 Worker

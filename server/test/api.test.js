@@ -1641,6 +1641,201 @@ describe('pause, backup, logs (phase 3)', () => {
     assert.ok(page1.data.logs[0].id > page1.data.logs[1].id);
   });
 
+  test('login failure audit is rate limited per IP, attempts still recorded', async () => {
+    const now = bj(2026, 12, 16);
+    await loginAt(now);
+    // 轮换用户名绕过 IP+用户名锁定：25 次失败只记 20 条审计，
+    // login_attempts 原始记录 25 条全在。
+    for (let i = 0; i < 25; i += 1) {
+      const res = await call('POST', '/api/admin/login', {
+        body: { username: `user${i}`, password: 'wrong-password' },
+        headers: { 'CF-Connecting-IP': '9.9.9.9' },
+        now,
+      });
+      assert.equal(res.status, 401);
+    }
+    const auditCount = () => env.DB.table('audit_logs')
+      .filter((row) => row.type === 'login_failure').length;
+    assert.equal(auditCount(), 20);
+    assert.equal(env.DB.table('login_attempts')
+      .filter((row) => row.kind === 'login' && row.ip === '9.9.9.9' && !row.success)
+      .length, 25);
+    // 窗口过后恢复记录
+    await call('POST', '/api/admin/login', {
+      body: { username: 'userx', password: 'wrong-password' },
+      headers: { 'CF-Connecting-IP': '9.9.9.9' },
+      now: now + 11 * 60 * 1000,
+    });
+    assert.equal(auditCount(), 21);
+  });
+
+  test('logs paginate in SQL with type filter and cursor', async () => {
+    const now = bj(2026, 12, 16);
+    const cookie = await loginAt(now);
+    for (let i = 0; i < 250; i += 1) {
+      env.DB.table('audit_logs').push({
+        id: 1000 + i, created_at: now + i,
+        type: i % 5 === 0 ? 'resume' : 'pause', detail: `行${i}`,
+      });
+    }
+    // 捕获 SQL，确认分页下推（LIMIT 绑定 + 行值 cursor），非整表读内存
+    const sqlSeen = [];
+    const originalPrepare = env.DB.prepare.bind(env.DB);
+    env.DB.prepare = (sql) => { sqlSeen.push(sql); return originalPrepare(sql); };
+    const seen = [];
+    let cursor = null;
+    for (let page = 0; page < 3; page += 1) {
+      const query = `/api/admin/logs?type=pause&limit=100`
+        + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : '');
+      const res = await call('GET', query, { cookie, now });
+      assert.equal(res.status, 200);
+      assert.ok(res.data.logs.every((log) => log.type === 'pause'));
+      seen.push(...res.data.logs.map((log) => log.id));
+      cursor = res.data.next_cursor;
+      if (!cursor) break;
+    }
+    env.DB.prepare = originalPrepare;
+    assert.equal(seen.length, 200); // 250 行中 pause 占 4/5
+    assert.equal(new Set(seen).size, 200);
+    assert.equal(cursor, null);
+    assert.ok(seen.every((id, i) => i === 0 || seen[i - 1] > id), 'id 倒序');
+    const logSql = sqlSeen.filter((sql) => sql.includes('audit_logs'));
+    assert.ok(logSql.length >= 2);
+    assert.ok(logSql.every((sql) => sql.includes('LIMIT ?')));
+    assert.ok(logSql.some((sql) => sql.includes('(created_at, id) < (?, ?)')));
+  });
+
+  test('backup export uses one batch snapshot and warns when oversized', async () => {
+    const now = bj(2026, 12, 16);
+    const cookie = await loginAt(now);
+    await call('POST', '/api/admin/messages', {
+      cookie, headers: csrf, now, body: { title: '快照消息' },
+    });
+    let batchCalls = 0;
+    let batchSql = [];
+    const originalBatch = env.DB.batch.bind(env.DB);
+    env.DB.batch = async (statements) => {
+      batchCalls += 1;
+      batchSql = statements.map((statement) => statement.sql);
+      return originalBatch(statements);
+    };
+    const exported = await call('GET', '/api/admin/backup', { cookie, now });
+    env.DB.batch = originalBatch;
+    assert.equal(exported.status, 200);
+    assert.equal(batchCalls, 1);
+    assert.equal(batchSql.length, 7);
+    assert.equal(exported.data.message_publications.length, 1);
+    assert.equal(exported.headers.get('X-Backup-Warning'), null);
+
+    // 任一表超过恢复上限：仍可下载，但响应头与日志警告
+    for (let i = 0; i < 10001; i += 1) {
+      env.DB.table('messages').push({ id: `bulk-${i}` });
+    }
+    const oversized = await call('GET', '/api/admin/backup', { cookie, now });
+    assert.equal(oversized.status, 200);
+    assert.match(oversized.headers.get('X-Backup-Warning'), /exceeds restore limits/);
+    const exportLogs = env.DB.table('audit_logs')
+      .filter((row) => row.type === 'backup_export');
+    assert.match(exportLogs[exportLogs.length - 1].detail, /警告：超过恢复上限/);
+  });
+
+  test('preset date rules cannot be changed via patch or mismatched restore', async () => {
+    const now = bj(2026, 12, 16);
+    const cookie = await loginAt(now);
+    const enabled = await call(
+      'POST', '/api/admin/reminders/presets/spring_festival/enable',
+      { cookie, headers: csrf, now, body: {} },
+    );
+    assert.equal(enabled.status, 200);
+    // 改日期规则拒绝，改标题/提前天数允许
+    assert.equal((await call('PATCH', `/api/admin/reminders/${enabled.data.id}`, {
+      cookie, headers: csrf, now, body: { month: 2 },
+    })).status, 400);
+    assert.equal((await call('PATCH', `/api/admin/reminders/${enabled.data.id}`, {
+      cookie, headers: csrf, now, body: { calendar_type: 'solar_yearly', month: 1, day: 1 },
+    })).status, 400);
+    const okPatch = await call('PATCH', `/api/admin/reminders/${enabled.data.id}`, {
+      cookie, headers: csrf, now, body: { title: '春节（家）', advance_days: 5 },
+    });
+    assert.equal(okPatch.status, 200);
+    assert.equal(okPatch.data.advance_days, 5);
+
+    // 错配备份：清明预置配公历 1/1、春节预置配公历，均拒绝且数据不变
+    const exported = await call('GET', '/api/admin/backup', { cookie, now });
+    const good = exported.data;
+    const mismatchedQingming = {
+      ...good,
+      reminders: [...good.reminders, {
+        id: 'bad-qingming', title: '清明节', kind: 'festival',
+        calendar_type: 'solar_yearly', month: 1, day: 1, is_leap_month: 0,
+        nth: null, weekday: null, once_date: null, start_year: null,
+        advance_days: 0, preset_key: 'qingming', enabled: 1,
+        created_at: now, updated_at: now,
+      }],
+    };
+    const mismatchedSpring = {
+      ...good,
+      reminders: good.reminders.map((row) => (row.preset_key === 'spring_festival'
+        ? { ...row, calendar_type: 'solar_yearly' }
+        : row)),
+    };
+    for (const body of [mismatchedQingming, mismatchedSpring]) {
+      const res = await call('POST', '/api/admin/restore', {
+        cookie, headers: csrf, now, body,
+      });
+      assert.equal(res.status, 400, JSON.stringify(res.data));
+      assert.equal(res.data.error.code, 'invalid_backup');
+    }
+    const reminders = await call('GET', '/api/admin/reminders', { cookie, now });
+    assert.equal(reminders.data.reminders.length, 1);
+    assert.equal(reminders.data.reminders[0].calendar_type, 'lunar_yearly');
+  });
+
+  test('weather fetch discarded when city changes mid-fetch', async () => {
+    const now = bj(2026, 12, 16);
+    const cookie = await loginAt(now);
+    await call('PUT', '/api/admin/settings', {
+      cookie, headers: csrf, now,
+      body: { city_name: '深圳', latitude: 22.5455, longitude: 114.0683 },
+    });
+    const setCity = (name, latitude, longitude) => {
+      for (const row of env.DB.table('settings')) {
+        if (row.key === 'city_name') row.value_json = JSON.stringify(name);
+        if (row.key === 'latitude') row.value_json = JSON.stringify(latitude);
+        if (row.key === 'longitude') row.value_json = JSON.stringify(longitude);
+      }
+    };
+    const forecastPayload = {
+      current: {
+        temperature_2m: 20, weather_code: 0, is_day: 1,
+        relative_humidity_2m: 50, apparent_temperature: 20, uv_index: 1,
+      },
+      daily: {
+        temperature_2m_max: [25], temperature_2m_min: [15],
+        precipitation_probability_max: [10],
+      },
+    };
+    // 抓取在途时恢复备份把城市改成北京：旧城市天气不得写回缓存
+    const changingFetch = async (url) => {
+      if (String(url).includes('air-quality')) {
+        return { ok: true, status: 200, json: async () => ({ current: { us_aqi: 50 } }) };
+      }
+      setCity('北京', 39.9, 116.4);
+      return { ok: true, status: 200, json: async () => forecastPayload };
+    };
+    assert.equal(await refreshWeather(env, now, changingFetch), null);
+    assert.equal(env.DB.table('weather_cache').length, 0);
+
+    // 失败路径同样不写回旧城市缓存行
+    setCity('深圳', 22.5455, 114.0683);
+    const failingFetch = async () => {
+      setCity('北京', 39.9, 116.4);
+      return { ok: false, status: 503, json: async () => ({}) };
+    };
+    await assert.rejects(() => refreshWeather(env, now, failingFetch));
+    assert.equal(env.DB.table('weather_cache').length, 0);
+  });
+
   test('cleanup deletes expired logs, sessions, pairings, attempts', async () => {
     const now = bj(2026, 12, 16);
     const day = 24 * 3600 * 1000;

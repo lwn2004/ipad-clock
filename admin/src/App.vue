@@ -173,8 +173,11 @@ async function loadHome() {
       api('/api/admin/weather'),
       api('/api/admin/settings'),
     ])
-    home.paused = Boolean(settingsResult.paused)
-    home.pausedUntil = settingsResult.paused_until ?? null
+    // 暂停操作进行中时不让旧的加载结果覆盖暂停状态。
+    if (!home.pauseBusy) {
+      home.paused = Boolean(settingsResult.paused)
+      home.pausedUntil = settingsResult.paused_until ?? null
+    }
     home.weather = weatherResult.weather
     home.devices = devicesResult.devices.length
     home.online = devicesResult.devices.filter(d => d.online).length
@@ -216,12 +219,15 @@ function pauseUntilText() {
 }
 
 async function pauseDisplay(until) {
+  // 暂停中直接改期/转无限期也走这里（服务端覆盖 paused_until），
+  // 不必先恢复，避免 iPad 闪现消息提醒。
+  const wasPaused = home.paused
   home.pauseBusy = true
   try {
     const result = await api('/api/admin/pause', { method: 'POST', body: { until } })
     home.paused = result.paused
     home.pausedUntil = result.paused_until
-    showToast('已暂停显示')
+    showToast(wasPaused ? '已修改暂停时间' : '已暂停显示')
   }
   catch (error) {
     showToast(error.message)
@@ -969,7 +975,10 @@ function logTypeLabel(type) {
   return found ? found.label : type
 }
 
+// 代次守卫：切换筛选后旧请求结果丢弃，不覆盖新列表。
+let logsSeq = 0
 async function loadLogs(reset = true) {
+  const seq = ++logsSeq
   logsLoading.value = true
   try {
     const params = new URLSearchParams({ limit: '30' })
@@ -978,14 +987,18 @@ async function loadLogs(reset = true) {
     if (!reset && logCursor.value)
       params.set('cursor', logCursor.value)
     const result = await api(`/api/admin/logs?${params}`)
+    if (seq !== logsSeq)
+      return
     logList.value = reset ? result.logs : [...logList.value, ...result.logs]
     logCursor.value = result.next_cursor
   }
   catch (error) {
-    showToast(error.message)
+    if (seq === logsSeq)
+      showToast(error.message)
   }
   finally {
-    logsLoading.value = false
+    if (seq === logsSeq)
+      logsLoading.value = false
   }
 }
 
@@ -1091,23 +1104,31 @@ function navigate(name) {
           <div class="row between">
             <h3>显示暂停</h3>
             <span class="badge" :data-status="home.paused ? 'scheduled' : 'active'">
-              {{ home.paused ? '暂停中' : '正常显示' }}
+              {{ home.loading ? '加载中…' : (home.paused ? '暂停中' : '正常显示') }}
             </span>
           </div>
+          <!-- 加载中禁用暂停相关操作：状态未知时误点会覆盖原定恢复时间 -->
           <template v-if="home.paused">
             <p class="muted">{{ pauseUntilText() }}。时钟与天气照常显示。</p>
-            <button class="primary" :disabled="home.pauseBusy" @click="resumeDisplay">
-              {{ home.pauseBusy ? '恢复中…' : '立即恢复' }}
+            <label>新恢复时间（北京时间）
+              <input v-model="home.pauseUntilLocal" type="datetime-local" :disabled="home.loading || home.pauseBusy">
+            </label>
+            <div class="row">
+              <button :disabled="home.loading || home.pauseBusy" @click="pauseUntilTime">改期到该时间</button>
+              <button :disabled="home.loading || home.pauseBusy" @click="pauseDisplay(null)">转无限期</button>
+            </div>
+            <button class="primary" :disabled="home.loading || home.pauseBusy" @click="resumeDisplay">
+              {{ home.pauseBusy ? '处理中…' : '立即恢复' }}
             </button>
           </template>
           <template v-else>
             <p class="muted">暂停期间 iPad 只显示时钟与天气，不显示消息与提醒；恢复后未过期的继续显示。</p>
             <label>恢复时间（北京时间，可选）
-              <input v-model="home.pauseUntilLocal" type="datetime-local">
+              <input v-model="home.pauseUntilLocal" type="datetime-local" :disabled="home.loading || home.pauseBusy">
             </label>
             <div class="row">
-              <button :disabled="home.pauseBusy" @click="pauseUntilTime">暂停到该时间</button>
-              <button :disabled="home.pauseBusy" @click="pauseDisplay(null)">无限期暂停</button>
+              <button :disabled="home.loading || home.pauseBusy" @click="pauseUntilTime">暂停到该时间</button>
+              <button :disabled="home.loading || home.pauseBusy" @click="pauseDisplay(null)">无限期暂停</button>
             </div>
           </template>
         </section>
@@ -1140,7 +1161,7 @@ function navigate(name) {
           <button @click="navigate('devices')">设备管理</button>
           <button @click="navigate('settings')">设置</button>
         </div>
-        <button class="ghost" :disabled="home.loading" @click="loadHome">刷新状态</button>
+        <button class="ghost" :disabled="home.loading || home.pauseBusy" @click="loadHome">刷新状态</button>
       </main>
 
       <!-- 消息 -->
