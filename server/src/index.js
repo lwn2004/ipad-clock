@@ -10,6 +10,7 @@ import {
   timingSafeEqual,
   verifyPassword,
 } from './crypto.js';
+import { leapMonth, lunarToSolar, qingmingDay } from './lunar.js';
 
 const SESSION_COOKIE = 'ipad_clock_session';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1124,6 +1125,419 @@ async function republishMessage(request, env, now, params) {
 
 // ---------- 设备鉴权与状态 ----------
 
+// ---------- 二期：日期提醒 ----------
+// occurrence（某次发生日期）按北京时间日期现算，不落库。
+// calendar_type: solar_yearly | lunar_yearly | once | nth_weekday 为
+// 用户可建类型；qingming（清明节气）/ lunar_last_day（除夕=腊月最后
+// 一天）只供内置预置使用，创建接口不接受。
+
+const REMINDER_KINDS = ['birthday', 'anniversary', 'festival', 'custom'];
+const REMINDER_TYPES = ['solar_yearly', 'lunar_yearly', 'once', 'nth_weekday'];
+
+const REMINDER_PRESETS = [
+  { key: 'spring_festival', title: '春节', calendar_type: 'lunar_yearly', month: 1, day: 1 },
+  { key: 'lantern_festival', title: '元宵节', calendar_type: 'lunar_yearly', month: 1, day: 15 },
+  { key: 'dragon_boat', title: '端午节', calendar_type: 'lunar_yearly', month: 5, day: 5 },
+  { key: 'qixi', title: '七夕', calendar_type: 'lunar_yearly', month: 7, day: 7 },
+  { key: 'mid_autumn', title: '中秋节', calendar_type: 'lunar_yearly', month: 8, day: 15 },
+  { key: 'double_ninth', title: '重阳节', calendar_type: 'lunar_yearly', month: 9, day: 9 },
+  { key: 'laba', title: '腊八节', calendar_type: 'lunar_yearly', month: 12, day: 8 },
+  { key: 'new_year_eve', title: '除夕', calendar_type: 'lunar_last_day' },
+  { key: 'new_year', title: '元旦', calendar_type: 'solar_yearly', month: 1, day: 1 },
+  { key: 'valentines', title: '情人节', calendar_type: 'solar_yearly', month: 2, day: 14 },
+  { key: 'womens_day', title: '妇女节', calendar_type: 'solar_yearly', month: 3, day: 8 },
+  { key: 'qingming', title: '清明节', calendar_type: 'qingming' },
+  { key: 'labour_day', title: '劳动节', calendar_type: 'solar_yearly', month: 5, day: 1 },
+  { key: 'childrens_day', title: '儿童节', calendar_type: 'solar_yearly', month: 6, day: 1 },
+  { key: 'teachers_day', title: '教师节', calendar_type: 'solar_yearly', month: 9, day: 10 },
+  { key: 'national_day', title: '国庆节', calendar_type: 'solar_yearly', month: 10, day: 1 },
+  { key: 'christmas', title: '圣诞节', calendar_type: 'solar_yearly', month: 12, day: 25 },
+  { key: 'mothers_day', title: '母亲节', calendar_type: 'nth_weekday', month: 5, nth: 2, weekday: 0 },
+  { key: 'fathers_day', title: '父亲节', calendar_type: 'nth_weekday', month: 6, nth: 3, weekday: 0 },
+];
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+function dateStr({ y, m, d }) { return `${y}-${pad2(m)}-${pad2(d)}`; }
+function civilDayNumber({ y, m, d }) { return Math.round(Date.UTC(y, m - 1, d) / DAY_MS); }
+
+// 当前北京时间日期（固定 UTC+8，无夏令时）。
+function beijingToday(now) {
+  const shifted = new Date(now + BEIJING_OFFSET_MS);
+  return {
+    y: shifted.getUTCFullYear(),
+    m: shifted.getUTCMonth() + 1,
+    d: shifted.getUTCDate(),
+  };
+}
+
+function solarMonthDays(year, month) {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+// 某一年（农历类型为农历年，其余为公历年）的 occurrence 公历日期。
+// 边界：2/29 非闰年按 2/28（一般化为日超过当月天数取最后一天）；
+// 农历日超过当月天数取最后一天（腊月三十小月年按廿九）；
+// 闰月提醒当年有该闰月在闰月过，否则按同名正月过；
+// nth=5 且当月没有第 5 个该星期几时该年无 occurrence（返回 null）。
+function occurrenceForYear(reminder, year) {
+  switch (reminder.calendar_type) {
+    case 'solar_yearly': {
+      const day = Math.min(reminder.day, solarMonthDays(year, reminder.month));
+      return { y: year, m: reminder.month, d: day };
+    }
+    case 'lunar_yearly': {
+      const useLeap = Boolean(reminder.is_leap_month) && leapMonth(year) === reminder.month;
+      return lunarToSolar(year, reminder.month, reminder.day, useLeap);
+    }
+    case 'lunar_last_day':
+      // 腊月三十遇小月由 lunarToSolar 收敛到廿九，即腊月最后一天。
+      return lunarToSolar(year, 12, 30, false);
+    case 'qingming':
+      return { y: year, m: 4, d: qingmingDay(year) };
+    case 'nth_weekday': {
+      const firstWeekday = new Date(Date.UTC(year, reminder.month - 1, 1)).getUTCDay();
+      const day = 1 + ((reminder.weekday - firstWeekday + 7) % 7) + (reminder.nth - 1) * 7;
+      if (day > solarMonthDays(year, reminder.month)) return null;
+      return { y: year, m: reminder.month, d: day };
+    }
+    case 'once': {
+      const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(reminder.once_date || '');
+      if (!match) return null;
+      return { y: Number(match[1]), m: Number(match[2]), d: Number(match[3]) };
+    }
+    default:
+      return null;
+  }
+}
+
+// 下一次 occurrence（>= 今天，北京时间）。农历腊月 occurrence 可能
+// 落在下一年公历（如除夕），故年份窗口取 today.y-1 .. today.y+2。
+// once 已过返回 null。occYear 为年龄计算用的年份（农历类型为农历年）。
+function nextOccurrence(reminder, today) {
+  const todayNumber = civilDayNumber(today);
+  if (reminder.calendar_type === 'once') {
+    const date = occurrenceForYear(reminder, today.y);
+    if (!date) return null;
+    const daysUntil = civilDayNumber(date) - todayNumber;
+    if (daysUntil < 0) return null;
+    return { date, occurrence_date: dateStr(date), days_until: daysUntil, occYear: date.y };
+  }
+  let best = null;
+  for (let year = today.y - 1; year <= today.y + 2; year += 1) {
+    const date = occurrenceForYear(reminder, year);
+    if (!date) continue;
+    const daysUntil = civilDayNumber(date) - todayNumber;
+    if (daysUntil < 0) continue;
+    if (!best || daysUntil < best.days_until) {
+      best = { date, occurrence_date: dateStr(date), days_until: daysUntil, occYear: year };
+    }
+  }
+  return best;
+}
+
+function reminderAgeText(reminder, occYear) {
+  if (!reminder.start_year) return null;
+  const years = occYear - reminder.start_year;
+  if (years <= 0) return null;
+  if (reminder.kind === 'birthday') return `满 ${years} 岁`;
+  if (reminder.kind === 'anniversary') return `第 ${years} 年`;
+  return null;
+}
+
+function publicReminder(row, today) {
+  const next = nextOccurrence(row, today);
+  return {
+    id: row.id,
+    title: row.title,
+    kind: row.kind,
+    calendar_type: row.calendar_type,
+    month: row.month ?? null,
+    day: row.day ?? null,
+    is_leap_month: Boolean(row.is_leap_month),
+    nth: row.nth ?? null,
+    weekday: row.weekday ?? null,
+    once_date: row.once_date ?? null,
+    start_year: row.start_year ?? null,
+    advance_days: row.advance_days,
+    preset_key: row.preset_key ?? null,
+    enabled: Boolean(row.enabled),
+    next_occurrence_date: next ? next.occurrence_date : null,
+    days_until: next ? next.days_until : null,
+    age_text: next ? reminderAgeText(row, next.occYear) : null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+function parseIntField(value, field, min, max) {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    fail(400, 'invalid_field', `字段 ${field} 必须是 ${min}–${max} 的整数`);
+  }
+  return value;
+}
+
+// 校验并归一化提醒字段。base 为现有行（编辑时合并后整体校验）。
+function parseReminder(body, base = null) {
+  const pick = (field, fallback) => (field in body ? body[field] : (base ? base[field] : fallback));
+  const title = pick('title', '');
+  const kind = pick('kind', 'custom');
+  const calendarType = pick('calendar_type', null);
+  const advanceDays = pick('advance_days', 0);
+  const startYear = pick('start_year', null);
+  const enabled = pick('enabled', true);
+
+  if (typeof title !== 'string' || !title.trim() || charCount(title) > 40) {
+    fail(400, 'invalid_field', '标题不能为空且不能超过 40 字');
+  }
+  if (!REMINDER_KINDS.includes(kind)) fail(400, 'invalid_field', 'kind 不合法');
+  // 预置行（qingming/lunar_last_day）编辑时允许保留原类型，但不允许
+  // 把自建提醒改成这两种、也不允许新建。
+  const presetOnly = ['qingming', 'lunar_last_day'];
+  if (!REMINDER_TYPES.includes(calendarType)
+    && !(base && base.preset_key && presetOnly.includes(calendarType)
+      && calendarType === base.calendar_type)) {
+    fail(400, 'invalid_field', 'calendar_type 不合法');
+  }
+  parseIntField(advanceDays, 'advance_days', 0, 30);
+  if (startYear !== null) parseIntField(startYear, 'start_year', 1900, 2100);
+  if (typeof enabled !== 'boolean' && enabled !== 0 && enabled !== 1) {
+    fail(400, 'invalid_field', 'enabled 必须是布尔值');
+  }
+
+  const result = {
+    title: title.trim(),
+    kind,
+    calendar_type: calendarType,
+    month: null, day: null, is_leap_month: 0,
+    nth: null, weekday: null, once_date: null,
+    start_year: startYear,
+    advance_days: advanceDays,
+    enabled: enabled ? 1 : 0,
+  };
+  if (calendarType === 'solar_yearly' || calendarType === 'lunar_yearly') {
+    result.month = parseIntField(pick('month', null), 'month', 1, 12);
+    result.day = parseIntField(pick('day', null), 'day', 1, calendarType === 'lunar_yearly' ? 30 : 31);
+    if (calendarType === 'solar_yearly') {
+      // 公历日期合法性：2/29 允许（非闰年按 2/28），2/30、4/31 不允许。
+      const maxDay = result.month === 2 ? 29 : solarMonthDays(2024, result.month);
+      if (result.day > maxDay) fail(400, 'invalid_field', '公历日期不合法');
+    } else {
+      const leap = pick('is_leap_month', false);
+      if (typeof leap !== 'boolean' && leap !== 0 && leap !== 1) {
+        fail(400, 'invalid_field', 'is_leap_month 必须是布尔值');
+      }
+      result.is_leap_month = leap ? 1 : 0;
+    }
+  } else if (calendarType === 'nth_weekday') {
+    result.month = parseIntField(pick('month', null), 'month', 1, 12);
+    result.nth = parseIntField(pick('nth', null), 'nth', 1, 5);
+    result.weekday = parseIntField(pick('weekday', null), 'weekday', 0, 6);
+  } else if (calendarType === 'once') {
+    const onceDate = pick('once_date', null);
+    const match = typeof onceDate === 'string'
+      && /^(\d{4})-(\d{2})-(\d{2})$/.exec(onceDate);
+    if (!match) fail(400, 'invalid_field', 'once_date 必须是 YYYY-MM-DD');
+    const [, y, m, d] = match.map(Number);
+    if (m < 1 || m > 12 || d < 1 || d > solarMonthDays(y, m)) {
+      fail(400, 'invalid_field', 'once_date 日期不合法');
+    }
+    result.once_date = onceDate;
+  }
+  return result;
+}
+
+async function insertReminder(env, fields, presetKey, now) {
+  const id = randomId();
+  await env.DB.prepare(
+    `INSERT INTO reminders (id, title, kind, calendar_type, month, day, is_leap_month,
+      nth, weekday, once_date, start_year, advance_days, preset_key, enabled,
+      created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    id, fields.title, fields.kind, fields.calendar_type, fields.month, fields.day,
+    fields.is_leap_month, fields.nth, fields.weekday, fields.once_date,
+    fields.start_year, fields.advance_days, presetKey, fields.enabled, now, now,
+  ).run();
+  return env.DB.prepare('SELECT * FROM reminders WHERE id = ?').bind(id).first();
+}
+
+async function listReminders(request, env, now) {
+  const { headers } = await requireAdmin(request, env, now);
+  const rows = await env.DB.prepare(
+    'SELECT * FROM reminders ORDER BY created_at ASC',
+  ).all();
+  const today = beijingToday(now);
+  const reminders = rows.results.map((row) => publicReminder(row, today));
+  // 按下次日期临近排序，无下一次（once 已过）排最后。
+  reminders.sort((a, b) => {
+    if (a.days_until === null) return 1;
+    if (b.days_until === null) return -1;
+    return a.days_until - b.days_until;
+  });
+  return json({ reminders }, 200, headers);
+}
+
+async function createReminder(request, env, now) {
+  requireCsrfHeader(request);
+  const { headers } = await requireAdmin(request, env, now);
+  const body = await parseJsonBody(request);
+  const fields = parseReminder(body);
+  const row = await insertReminder(env, fields, null, now);
+  return json(publicReminder(row, beijingToday(now)), 201, headers);
+}
+
+async function patchReminder(request, env, now, params) {
+  requireCsrfHeader(request);
+  const { headers } = await requireAdmin(request, env, now);
+  const existing = await env.DB.prepare('SELECT * FROM reminders WHERE id = ?')
+    .bind(params.id).first();
+  if (!existing) fail(404, 'reminder_not_found', '提醒不存在');
+  const body = await parseJsonBody(request);
+  const fields = parseReminder(body, existing);
+  // updated_at 单调递增，保证同毫秒编辑也改变 state 签名。
+  const updatedAt = Math.max(now, existing.updated_at + 1);
+  await env.DB.prepare(
+    `UPDATE reminders SET title = ?, kind = ?, calendar_type = ?, month = ?, day = ?,
+      is_leap_month = ?, nth = ?, weekday = ?, once_date = ?, start_year = ?,
+      advance_days = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+  ).bind(
+    fields.title, fields.kind, fields.calendar_type, fields.month, fields.day,
+    fields.is_leap_month, fields.nth, fields.weekday, fields.once_date,
+    fields.start_year, fields.advance_days, fields.enabled, updatedAt, params.id,
+  ).run();
+  const row = await env.DB.prepare('SELECT * FROM reminders WHERE id = ?')
+    .bind(params.id).first();
+  return json(publicReminder(row, beijingToday(now)), 200, headers);
+}
+
+async function deleteReminder(request, env, now, params) {
+  requireCsrfHeader(request);
+  const { headers } = await requireAdmin(request, env, now);
+  const existing = await env.DB.prepare('SELECT * FROM reminders WHERE id = ?')
+    .bind(params.id).first();
+  if (!existing) fail(404, 'reminder_not_found', '提醒不存在');
+  await env.DB.prepare('DELETE FROM reminder_reads WHERE reminder_id = ?')
+    .bind(params.id).run();
+  await env.DB.prepare('DELETE FROM reminders WHERE id = ?').bind(params.id).run();
+  return json({ ok: true }, 200, headers);
+}
+
+async function listPresets(request, env, now) {
+  const { headers } = await requireAdmin(request, env, now);
+  const rows = await env.DB.prepare('SELECT * FROM reminders').all();
+  const byKey = new Map(
+    rows.results.filter((row) => row.preset_key).map((row) => [row.preset_key, row]),
+  );
+  const today = beijingToday(now);
+  const presets = REMINDER_PRESETS.map((preset) => {
+    const row = byKey.get(preset.key);
+    const next = nextOccurrence(
+      { ...preset, is_leap_month: 0, once_date: null }, today,
+    );
+    return {
+      key: preset.key,
+      title: preset.title,
+      calendar_type: preset.calendar_type,
+      month: preset.month ?? null,
+      day: preset.day ?? null,
+      nth: preset.nth ?? null,
+      weekday: preset.weekday ?? null,
+      enabled: Boolean(row && row.enabled),
+      reminder_id: row ? row.id : null,
+      advance_days: row ? row.advance_days : 0,
+      next_occurrence_date: next ? next.occurrence_date : null,
+      days_until: next ? next.days_until : null,
+    };
+  });
+  return json({ presets }, 200, headers);
+}
+
+// 启用预置：已有行则置 enabled=1（防重复），没有才创建。
+// 可带 {advance_days}。停用：置 enabled=0（保留行与已读记录）。
+async function setPresetEnabled(request, env, now, params, enable) {
+  requireCsrfHeader(request);
+  const { headers } = await requireAdmin(request, env, now);
+  const preset = REMINDER_PRESETS.find((item) => item.key === params.key);
+  if (!preset) fail(404, 'preset_not_found', '预置节日不存在');
+  const body = enable ? await parseJsonBody(request) : {};
+  let advanceDays = null;
+  if (body && 'advance_days' in body) {
+    advanceDays = parseIntField(body.advance_days, 'advance_days', 0, 30);
+  }
+  const existing = await env.DB.prepare(
+    'SELECT * FROM reminders WHERE preset_key = ?',
+  ).bind(preset.key).first();
+  let row;
+  if (existing) {
+    const updatedAt = Math.max(now, existing.updated_at + 1);
+    await env.DB.prepare(
+      'UPDATE reminders SET enabled = ?, advance_days = ?, updated_at = ? WHERE id = ?',
+    ).bind(
+      enable ? 1 : 0,
+      advanceDays === null ? existing.advance_days : advanceDays,
+      updatedAt, existing.id,
+    ).run();
+    row = await env.DB.prepare('SELECT * FROM reminders WHERE id = ?')
+      .bind(existing.id).first();
+  } else if (enable) {
+    row = await insertReminder(env, {
+      title: preset.title,
+      kind: 'festival',
+      calendar_type: preset.calendar_type,
+      month: preset.month ?? null,
+      day: preset.day ?? null,
+      is_leap_month: 0,
+      nth: preset.nth ?? null,
+      weekday: preset.weekday ?? null,
+      once_date: null,
+      start_year: null,
+      advance_days: advanceDays === null ? 0 : advanceDays,
+      enabled: 1,
+    }, preset.key, now);
+  } else {
+    // 从未启用过就停用：幂等成功。
+    return json({ ok: true, key: preset.key, enabled: false }, 200, headers);
+  }
+  return json(publicReminder(row, beijingToday(now)), 200, headers);
+}
+
+// 设备 state 里的有效提醒：enabled、下一次 occurrence 在
+// [今天, 今天+advance_days] 内、且本次未读。按 days_until 升序。
+async function activeReminders(env, now) {
+  const today = beijingToday(now);
+  const rows = await env.DB.prepare(
+    'SELECT * FROM reminders WHERE enabled = ?',
+  ).bind(1).all();
+  const reads = await env.DB.prepare(
+    'SELECT * FROM reminder_reads',
+  ).all();
+  const readSet = new Set(
+    reads.results.map((row) => `${row.reminder_id}|${row.occurrence_date}`),
+  );
+  const active = [];
+  for (const row of rows.results) {
+    const next = nextOccurrence(row, today);
+    if (!next || next.days_until > row.advance_days) continue;
+    if (readSet.has(`${row.id}|${next.occurrence_date}`)) continue;
+    active.push({
+      id: row.id,
+      title: row.title,
+      kind: row.kind,
+      occurrence_date: next.occurrence_date,
+      days_until: next.days_until,
+      age_text: reminderAgeText(row, next.occYear),
+      is_today: next.days_until === 0,
+      updated_at: row.updated_at,
+    });
+  }
+  active.sort((a, b) => a.days_until - b.days_until
+    || a.title.localeCompare(b.title));
+  return { today, active };
+}
+
 async function requireDevice(request, env, now) {
   const authorization = request.headers.get('Authorization') || '';
   const token = authorization.startsWith('Bearer ')
@@ -1170,6 +1584,40 @@ async function markMessageRead(request, env, now, params) {
   return json({ ok: true, read_at: now, already_read: false });
 }
 
+// 设备标记提醒已读：按 (reminder_id, occurrence_date) 幂等。
+// occurrence_date 由设备从 state 里原样带回；校验格式与提醒存在，
+// 不校验它是否正是当前 occurrence（跨天瞬间点已读也应成功）。
+async function markReminderRead(request, env, now, params) {
+  const device = await requireDevice(request, env, now);
+  const reminder = await env.DB.prepare('SELECT * FROM reminders WHERE id = ?')
+    .bind(params.id).first();
+  if (!reminder) fail(404, 'reminder_not_found', '提醒不存在');
+  const body = await parseJsonBody(request);
+  const occurrenceDate = body.occurrence_date;
+  if (typeof occurrenceDate !== 'string'
+    || !/^\d{4}-\d{2}-\d{2}$/.test(occurrenceDate)) {
+    fail(400, 'invalid_field', 'occurrence_date 必须是 YYYY-MM-DD');
+  }
+  const existing = await env.DB.prepare(
+    'SELECT * FROM reminder_reads WHERE reminder_id = ? AND occurrence_date = ?',
+  ).bind(params.id, occurrenceDate).first();
+  if (existing) {
+    return json({ ok: true, read_at: existing.read_at, already_read: true });
+  }
+  try {
+    await env.DB.prepare(
+      'INSERT INTO reminder_reads (reminder_id, occurrence_date, read_at, device_id) VALUES (?, ?, ?, ?)',
+    ).bind(params.id, occurrenceDate, now, device.id).run();
+  } catch {
+    const raced = await env.DB.prepare(
+      'SELECT * FROM reminder_reads WHERE reminder_id = ? AND occurrence_date = ?',
+    ).bind(params.id, occurrenceDate).first();
+    if (raced) return json({ ok: true, read_at: raced.read_at, already_read: true });
+    throw new Error('mark reminder read failed');
+  }
+  return json({ ok: true, read_at: now, already_read: false });
+}
+
 async function deviceState(request, env, now, params, url) {
   const device = await requireDevice(request, env, now);
 
@@ -1184,8 +1632,13 @@ async function deviceState(request, env, now, params, url) {
   // 预约到点/过期/已读/取消都会让集合变化，编辑让 updated_at 变化，
   // 因此签名自然随之改变，无需定时任务触发。
   const active = rows.results.filter((row) => derivedStatus(row, now) === 'active');
+  const { today, active: reminders } = await activeReminders(env, now);
   const signature = await sha256Base64Url(JSON.stringify({
     messages: active.map((row) => [row.id, row.pub_updated_at, row.message_updated_at]),
+    // 提醒的 days_until/is_today 随北京时间日期变化，签名纳入今天，
+    // 跨天必然 changed 一次；已读让提醒离开集合、编辑改 updated_at。
+    beijing_date: dateStr(today),
+    reminders: reminders.map((item) => [item.id, item.occurrence_date, item.updated_at]),
     city_name: settings.city_name,
     latitude: settings.latitude,
     longitude: settings.longitude,
@@ -1211,6 +1664,7 @@ async function deviceState(request, env, now, params, url) {
       publish_at: row.publish_at,
       expires_at: row.expires_at,
     })),
+    reminders: reminders.map(({ updated_at, ...item }) => item),
     weather,
     settings,
     device: { id: device.id, name: device.name },
@@ -1219,7 +1673,7 @@ async function deviceState(request, env, now, params, url) {
 
 async function health(request, env, now) {
   await env.DB.prepare('SELECT 1 AS ok').first();
-  return json({ ok: true, server_time: now, version: 'm5' });
+  return json({ ok: true, server_time: now, version: 'reminders' });
 }
 
 // ---------- 路由与 CORS ----------
@@ -1252,6 +1706,16 @@ const routes = [
   ['POST', /^\/api\/device\/pairings$/, createPairing],
   ['GET', /^\/api\/device\/pairings\/(?<id>[^/]+)$/, pairingStatus],
   ['POST', /^\/api\/device\/messages\/(?<id>[^/]+)\/read$/, markMessageRead],
+  ['GET', /^\/api\/admin\/reminders$/, listReminders],
+  ['POST', /^\/api\/admin\/reminders$/, createReminder],
+  ['GET', /^\/api\/admin\/reminders\/presets$/, listPresets],
+  ['POST', /^\/api\/admin\/reminders\/presets\/(?<key>[^/]+)\/enable$/,
+    (req, env, now, params) => setPresetEnabled(req, env, now, params, true)],
+  ['POST', /^\/api\/admin\/reminders\/presets\/(?<key>[^/]+)\/disable$/,
+    (req, env, now, params) => setPresetEnabled(req, env, now, params, false)],
+  ['PATCH', /^\/api\/admin\/reminders\/(?<id>[^/]+)$/, patchReminder],
+  ['DELETE', /^\/api\/admin\/reminders\/(?<id>[^/]+)$/, deleteReminder],
+  ['POST', /^\/api\/device\/reminders\/(?<id>[^/]+)\/read$/, markReminderRead],
   ['GET', /^\/api\/device\/state$/, deviceState],
 ];
 
@@ -1268,8 +1732,9 @@ function corsHeaders(request, env) {
   };
 }
 
-export async function handleRequest(request, env) {
-  const now = Date.now();
+// nowOverride 仅供测试注入固定时间（提醒的跨天/跨年场景），生产不传。
+export async function handleRequest(request, env, nowOverride = null) {
+  const now = nowOverride === null ? Date.now() : nowOverride;
   const url = new URL(request.url);
   const isDeviceApi = url.pathname.startsWith('/api/device/');
   const cors = isDeviceApi ? corsHeaders(request, env) : {};
