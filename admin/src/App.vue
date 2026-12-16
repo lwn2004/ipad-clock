@@ -136,19 +136,42 @@ async function logout() {
 }
 
 // ---------- 首页 ----------
-const home = reactive({ online: 0, devices: 0, unread: 0, unreadCapped: false, loading: false })
+const home = reactive({
+  online: 0, devices: 0, unread: 0, unreadCapped: false, loading: false,
+  weather: null, weatherRefreshing: false,
+})
+
+// WMO 天气代码中文描述，与时钟前端 src/utils/weather.js 同口径。
+const WEATHER_TEXT = {
+  0: '晴朗', 1: '晴间多云', 2: '多云', 3: '阴', 45: '雾', 48: '沉积雾',
+  51: '小毛毛雨', 53: '毛毛雨', 55: '大毛毛雨', 56: '轻微冻毛毛雨', 57: '冻毛毛雨',
+  61: '小雨', 63: '中雨', 65: '大雨', 66: '轻微冻雨', 67: '冻雨',
+  71: '小雪', 73: '中雪', 75: '大雪', 77: '雪粒',
+  80: '小阵雨', 81: '阵雨', 82: '强阵雨', 85: '小阵雪', 86: '阵雪',
+  95: '雷阵雨', 96: '雷雨伴有冰雹', 99: '强雷雨伴冰雹',
+}
+
+function weatherText(code) {
+  return WEATHER_TEXT[code] || '未知'
+}
+
+function roundOrDash(value) {
+  return typeof value === 'number' ? Math.round(value) : '—'
+}
 
 async function loadHome() {
   if (!user.value)
     return
   home.loading = true
   try {
-    const [devicesResult, activeResult] = await Promise.all([
+    const [devicesResult, activeResult, weatherResult] = await Promise.all([
       api('/api/admin/devices'),
       // 复用消息列表接口数未读：limit=100，满页时显示 100+。
       // 家庭规模够用，不为一个数字加汇总接口；量大了再加。
       api('/api/admin/messages?status=active&limit=100'),
+      api('/api/admin/weather'),
     ])
+    home.weather = weatherResult.weather
     home.devices = devicesResult.devices.length
     home.online = devicesResult.devices.filter(d => d.online).length
     home.unread = activeResult.publications.length
@@ -159,6 +182,22 @@ async function loadHome() {
   }
   finally {
     home.loading = false
+  }
+}
+
+// 手动刷新天气入口只放首页天气卡片，设置页选城后自动调一次刷新接口。
+async function refreshWeather() {
+  home.weatherRefreshing = true
+  try {
+    const result = await api('/api/admin/weather/refresh', { method: 'POST' })
+    home.weather = result.weather
+    showToast(result.refreshed ? '天气已更新' : '刚更新过，5 分钟内不重复抓取')
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+  finally {
+    home.weatherRefreshing = false
   }
 }
 
@@ -491,7 +530,12 @@ async function toggleDevice(device) {
 }
 
 // ---------- 设置 ----------
-const cityName = ref('')
+// 城市只走搜索选择（存名称+经纬度），不提供手动改名：
+// 名称与坐标必须对应，手填名字会让天气标错城市。
+const currentCity = reactive({ city_name: '', latitude: null, longitude: null })
+const cityQuery = ref('')
+const cityResults = ref([])
+const citySearching = ref(false)
 const cityBusy = ref(false)
 const settingsLoading = ref(false)
 const passwordForm = reactive({ current: '', next: '', confirm: '' })
@@ -502,7 +546,9 @@ async function loadSettings() {
   settingsLoading.value = true
   try {
     const result = await api('/api/admin/settings')
-    cityName.value = result.city_name
+    currentCity.city_name = result.city_name
+    currentCity.latitude = result.latitude
+    currentCity.longitude = result.longitude
   }
   catch (error) {
     showToast(error.message)
@@ -512,15 +558,47 @@ async function loadSettings() {
   }
 }
 
-async function submitCity() {
+async function searchCities() {
+  const query = cityQuery.value.trim()
+  if (!query) {
+    showToast('先输入城市名')
+    return
+  }
+  citySearching.value = true
+  try {
+    cityResults.value = await api(`/api/admin/cities?q=${encodeURIComponent(query)}`)
+    if (!cityResults.value.length)
+      showToast('没搜到这个城市，换个名字试试')
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+  finally {
+    citySearching.value = false
+  }
+}
+
+async function selectCity(city) {
   cityBusy.value = true
   try {
     const result = await api('/api/admin/settings', {
       method: 'PUT',
-      body: { city_name: cityName.value },
+      body: { city_name: city.name, latitude: city.latitude, longitude: city.longitude },
     })
-    cityName.value = result.city_name
-    showToast('城市已保存')
+    currentCity.city_name = result.city_name
+    currentCity.latitude = result.latitude
+    currentCity.longitude = result.longitude
+    cityResults.value = []
+    cityQuery.value = ''
+    // 换城后立刻抓一次新城市天气（服务端对换城不受 5 分钟限流）。
+    try {
+      const weather = await api('/api/admin/weather/refresh', { method: 'POST' })
+      home.weather = weather.weather
+      showToast(`已切换到${result.city_name}，天气已更新`)
+    }
+    catch {
+      showToast(`已切换到${result.city_name}，天气刷新失败，稍后在首页重试`)
+    }
   }
   catch (error) {
     showToast(error.message)
@@ -648,11 +726,31 @@ function navigate(name) {
             <span class="stat-num">{{ home.unread }}{{ home.unreadCapped ? '+' : '' }}</span>
             <span class="muted">未读消息</span>
           </section>
-          <section class="card stat">
-            <span class="stat-num">—</span>
-            <span class="muted">天气状态（M5 接入）</span>
-          </section>
         </div>
+        <section class="card weather-card">
+          <div class="row between">
+            <h3>天气</h3>
+            <button class="ghost" :disabled="home.weatherRefreshing" @click="refreshWeather">
+              {{ home.weatherRefreshing ? '刷新中…' : '立即刷新' }}
+            </button>
+          </div>
+          <template v-if="home.weather">
+            <div class="weather-main">
+              <span class="weather-temp">{{ roundOrDash(home.weather.temperature) }}°</span>
+              <span>{{ home.weather.city_name }} · {{ weatherText(home.weather.weather_code) }}</span>
+              <span class="muted">{{ roundOrDash(home.weather.temp_min) }}° / {{ roundOrDash(home.weather.temp_max) }}°</span>
+            </div>
+            <div class="weather-grid muted">
+              <span>湿度 {{ roundOrDash(home.weather.humidity) }}%</span>
+              <span>体感 {{ roundOrDash(home.weather.apparent_temperature) }}°</span>
+              <span>紫外线 {{ roundOrDash(home.weather.uv_index) }}</span>
+              <span>降雨概率 {{ roundOrDash(home.weather.precipitation_probability) }}%</span>
+              <span>AQI（美标）{{ roundOrDash(home.weather.us_aqi) }}</span>
+              <span>更新 {{ formatBeijing(home.weather.fetched_at) }}</span>
+            </div>
+          </template>
+          <p v-else class="muted">暂无天气数据，点「立即刷新」抓取一次（之后每小时自动更新）。</p>
+        </section>
         <div class="quick-grid">
           <button class="primary" @click="navigate('messages'); openCreate()">发消息</button>
           <button @click="navigate('devices')">设备管理</button>
@@ -857,13 +955,28 @@ function navigate(name) {
         <h2>设置</h2>
         <section class="card form-card">
           <h3>天气城市</h3>
-          <label>城市名
-            <input v-model="cityName" placeholder="如：广州">
+          <p class="muted small">
+            当前：{{ currentCity.city_name || '—' }}
+            <template v-if="currentCity.latitude !== null">
+              （{{ currentCity.latitude }}, {{ currentCity.longitude }}）
+            </template>
+          </p>
+          <label>搜索城市
+            <input v-model="cityQuery" placeholder="如：深圳" @keyup.enter="searchCities">
           </label>
-          <p class="muted small">城市搜索与经纬度在 M5 天气接入时补齐，现在先存城市名。</p>
-          <button class="primary" :disabled="cityBusy" @click="submitCity">
-            {{ cityBusy ? '保存中…' : '保存城市' }}
+          <button class="primary" :disabled="citySearching || cityBusy" @click="searchCities">
+            {{ citySearching ? '搜索中…' : '搜索' }}
           </button>
+          <div v-if="cityResults.length" class="city-results">
+            <button
+              v-for="(city, index) in cityResults" :key="index"
+              :disabled="cityBusy" @click="selectCity(city)"
+            >
+              {{ city.name }}
+              <span class="muted small">{{ [city.admin1, city.country].filter(Boolean).join(' · ') }}</span>
+            </button>
+          </div>
+          <p class="muted small">点选搜索结果即保存并立即刷新天气；所有 iPad 共用同一城市。</p>
         </section>
         <section class="card form-card">
           <h3>修改密码</h3>

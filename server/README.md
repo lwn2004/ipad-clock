@@ -5,8 +5,8 @@ Cloudflare Worker + D1，纯 JS ES modules、零运行时依赖。
 
 范围：健康检查、管理员初始化/登录/登出/改密码、设备配对
 （申请 → 管理员认领 → 设备一次性领取令牌）、设备列表/禁用/启用、
-消息发布/预约/过期/取消/重新发布/已读、设备状态轮询与状态签名。
-天气数据 M5 接入（state 里 weather 暂为 null）。
+消息发布/预约/过期/取消/重新发布/已读、设备状态轮询与状态签名、
+天气（Open-Meteo 服务端每小时抓取缓存，state 下发）。
 后台管理界面在 `admin/`（Vue 3），构建产物由本 Worker 静态资源托管，
 打开 `https://clock.linwn.net/` 即后台。
 
@@ -59,7 +59,7 @@ npm run deploy
 
 ```bash
 curl https://clock.linwn.net/api/health
-# {"ok":true,"server_time":...,"version":"m2"}
+# {"ok":true,"server_time":...,"version":"m5"}
 ```
 
 **上线前必须在 iPad 2 真机打开 `https://clock.linwn.net/api/health`**
@@ -115,8 +115,11 @@ npx wrangler secret put SETUP_TOKEN
 | POST | `/api/admin/logout` | 会话 Cookie + `X-Requested-With` | 登出 |
 | GET | `/api/admin/me` | 会话 Cookie | 当前管理员 |
 | POST | `/api/admin/change-password` | 会话 + CSRF 头 | 改密码，撤销其他会话 |
-| GET | `/api/admin/settings` | 会话 | 读设置（city_name） |
-| PUT | `/api/admin/settings` | 会话 + CSRF 头 | 写 city_name（≤50 字） |
+| GET | `/api/admin/settings` | 会话 | 读设置（city_name/latitude/longitude，默认广州） |
+| PUT | `/api/admin/settings` | 会话 + CSRF 头 | 写城市三字段（可部分传、整组落库；经纬度范围校验） |
+| GET | `/api/admin/cities?q=` | 会话 | 城市搜索（代理 Open-Meteo Geocoding，只回名称/省/国家/经纬度） |
+| GET | `/api/admin/weather` | 会话 | 当前天气缓存（无缓存 `weather:null`，含 status/error） |
+| POST | `/api/admin/weather/refresh` | 会话 + CSRF 头 | 手动刷新天气（5 分钟限流回缓存，换城不受限） |
 | POST | `/api/admin/devices/claim` | 会话 + CSRF 头 | 输入配对码 + 设备名认领 |
 | GET | `/api/admin/devices` | 会话 | 设备列表（含在线状态） |
 | POST | `/api/admin/devices/:id/disable` | 会话 + CSRF 头 | 禁用设备 |
@@ -145,8 +148,38 @@ npx wrangler secret put SETUP_TOKEN
   优先级 cancelled > read > expired > scheduled > active（已读后过期仍显示已读；取消已读批次显示已取消）。
 - 只有预约中/显示中可编辑；重新发布生成独立未读批次，编辑任一批次不改其他批次历史内容（写时复制）。
 - 设备已读：已取消/未到发布时间返回 409，已过期允许（刚显示完点已读），重复已读幂等。
-- 状态签名对有效未读批次（id + 更新时间）、城市设置、天气更新时间做 SHA-256；
-  预约到点、过期、已读、编辑、取消都会自然改变签名。
+- 状态签名对有效未读批次（id + 更新时间）、城市设置（名称+经纬度）、
+  天气 `fetched_at` 做 SHA-256；预约到点、过期、已读、编辑、取消、
+  天气更新都会自然改变签名。
+
+天气（M5）：
+
+- cron 每小时第 7 分钟（UTC）抓取，`wrangler.toml` 的 `[triggers]`；
+  也可后台首页手动刷新。数据源 Open-Meteo forecast + air-quality，
+  时区固定 Asia/Shanghai，存 `weather_cache` 单行，所有设备共用。
+- 归一化字段（state 的 `weather` 与后台天气接口同结构）：
+  `city_name`、`latitude`、`longitude`、`temperature`（°C）、
+  `weather_code`（WMO 代码）、`is_day`（1/0）、`humidity`（%）、
+  `apparent_temperature`（体感 °C）、`uv_index`、`temp_max`/`temp_min`
+  （今日最高/最低 °C）、`precipitation_probability`（今日降雨概率最大值 %，
+  口径与旧时钟页的当前小时值不同）、`us_aqi`（美标 US AQI）、
+  `fetched_at`（epoch 毫秒）。无缓存时 state 的 `weather` 为 null。
+- forecast 抓取失败保留旧缓存并记 `status=error`；AQI 失败存无 AQI 的
+  新数据（`us_aqi:null`），天气主体更新优先。
+- 手动刷新距上次成功抓取 <5 分钟且城市未变时不打上游，直接回缓存
+  并标 `refreshed:false, reason:"rate_limited"`；换城市后不受限。
+- 城市三字段整组读：经纬度缺失/非法时整组回落默认广州
+  （23.1291, 113.2644），避免只存了城市名却用默认坐标抓天气错位；
+  部署 M5 后建议在后台设置页搜索选一次城市确认。
+
+部署注意事项（M5 cron）：
+
+- 用 wrangler deploy 时 `[triggers]` 随部署生效。
+- 通过 Cloudflare API 上传脚本部署时，triggers 不随脚本走，部署后需
+  单独设置：`PUT /accounts/{account_id}/workers/scripts/ipad-clock/schedules`
+  body 为 `[{"cron":"7 * * * *"}]`（整体覆盖该 Worker 的 cron 列表）。
+- 首次部署后天气缓存为空：等下一个整点过 7 分钟 cron 自动抓，
+  或登录后台首页点天气卡片「立即刷新」马上抓一次。
 
 安全约定：
 

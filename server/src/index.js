@@ -1,4 +1,4 @@
-// ipad-clock 一期 M1+M2：Worker 入口与全部 API（登录/配对/消息/状态）。
+// ipad-clock 一期 M1+M2+M5：Worker 入口与全部 API（登录/配对/消息/状态/天气）。
 // 纯 JS、零运行时依赖，手写小路由器。所有 SQL 均参数绑定。
 
 import {
@@ -295,47 +295,296 @@ async function bootstrapStatus(request, env, now) {
   return json({ initialized: Boolean(existing) });
 }
 
-const DEFAULT_CITY_NAME = '广州';
+// ---------- 设置与天气（M5） ----------
 
-async function readCityName(env) {
-  const row = await env.DB.prepare(
-    'SELECT value_json FROM settings WHERE key = ?',
-  ).bind('city_name').first();
-  if (row) {
+// 默认城市广州。设置三字段（city_name/latitude/longitude）按一个整体读：
+// 经纬度缺失或非法时整组回落默认，避免 M4 时期只存了城市名、
+// 却拿默认城市坐标抓天气再标上那个城市名的错位。后台搜索选城后
+// 三字段一起写入，此后以存储值为准。
+const DEFAULT_CITY = { city_name: '广州', latitude: 23.1291, longitude: 113.2644 };
+const WEATHER_REFRESH_MIN_INTERVAL_MS = 5 * 60 * 1000;
+const UPSTREAM_TIMEOUT_MS = 8000;
+
+function isValidLatitude(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= -90 && value <= 90;
+}
+
+function isValidLongitude(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= -180 && value <= 180;
+}
+
+async function readSettings(env) {
+  const rows = await env.DB.prepare('SELECT key, value_json FROM settings').all();
+  const stored = {};
+  for (const row of rows.results) {
     try {
-      const parsed = JSON.parse(row.value_json);
-      if (typeof parsed === 'string' && parsed) return parsed;
+      stored[row.key] = JSON.parse(row.value_json);
     } catch {
-      // 设置损坏时回落默认值。
+      // 单个设置损坏时忽略该键，走下面的整组回落。
     }
   }
-  return DEFAULT_CITY_NAME;
+  if (isValidLatitude(stored.latitude) && isValidLongitude(stored.longitude)) {
+    const name = typeof stored.city_name === 'string' && stored.city_name.trim()
+      ? stored.city_name.trim()
+      : DEFAULT_CITY.city_name;
+    return { city_name: name, latitude: stored.latitude, longitude: stored.longitude };
+  }
+  return { ...DEFAULT_CITY };
+}
+
+async function writeSetting(env, key, value, now) {
+  const valueJson = JSON.stringify(value);
+  const updated = await env.DB.prepare(
+    'UPDATE settings SET value_json = ?, updated_at = ? WHERE key = ?',
+  ).bind(valueJson, now, key).run();
+  if (!updated.meta || updated.meta.changes !== 1) {
+    await env.DB.prepare(
+      'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
+    ).bind(key, valueJson, now).run();
+  }
 }
 
 async function getSettings(request, env, now) {
   const { headers } = await requireAdmin(request, env, now);
-  return json({ city_name: await readCityName(env) }, 200, headers);
+  return json(await readSettings(env), 200, headers);
 }
 
-// 一期只开放 city_name；城市搜索与经纬度 M5 天气接入时再扩。
+// 支持只传部分字段（与当前有效设置合并），但三字段总是整组落库，
+// 保证读回时不会出现只有城市名没有经纬度的半成品。
 async function putSettings(request, env, now) {
   requireCsrfHeader(request);
   const { headers } = await requireAdmin(request, env, now);
   const body = await parseJsonBody(request);
-  const cityName = typeof body.city_name === 'string' ? body.city_name.trim() : '';
-  if (!cityName || [...cityName].length > 50) {
-    fail(400, 'invalid_field', '城市名不能为空且不能超过 50 字');
+  const has = (field) => Object.prototype.hasOwnProperty.call(body, field);
+  if (!has('city_name') && !has('latitude') && !has('longitude')) {
+    fail(400, 'invalid_field', '至少提供 city_name、latitude、longitude 之一');
   }
-  const valueJson = JSON.stringify(cityName);
+  const next = await readSettings(env);
+  if (has('city_name')) {
+    const cityName = typeof body.city_name === 'string' ? body.city_name.trim() : '';
+    if (!cityName || [...cityName].length > 50) {
+      fail(400, 'invalid_field', '城市名不能为空且不能超过 50 字');
+    }
+    next.city_name = cityName;
+  }
+  if (has('latitude')) {
+    if (!isValidLatitude(body.latitude)) {
+      fail(400, 'invalid_field', 'latitude 必须是 -90 到 90 之间的数字');
+    }
+    next.latitude = body.latitude;
+  }
+  if (has('longitude')) {
+    if (!isValidLongitude(body.longitude)) {
+      fail(400, 'invalid_field', 'longitude 必须是 -180 到 180 之间的数字');
+    }
+    next.longitude = body.longitude;
+  }
+  await writeSetting(env, 'city_name', next.city_name, now);
+  await writeSetting(env, 'latitude', next.latitude, now);
+  await writeSetting(env, 'longitude', next.longitude, now);
+  return json(next, 200, headers);
+}
+
+// 上游 fetch 可注入：测试传 env.WEATHER_FETCH 假实现，不打真实网络；
+// 生产用全局 fetch。refreshWeather 也接受参数注入。
+function upstreamFetch(env, fetchImpl) {
+  return fetchImpl || env.WEATHER_FETCH || globalThis.fetch;
+}
+
+async function fetchUpstreamJson(env, fetchImpl, url) {
+  const doFetch = upstreamFetch(env, fetchImpl);
+  const response = await doFetch(url, { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+  if (!response || !response.ok) {
+    throw new Error(`upstream HTTP ${response ? response.status : 'no response'}`);
+  }
+  return response.json();
+}
+
+// 城市搜索代理 Open-Meteo Geocoding：只回需要的字段，不透传上游整包。
+async function searchCities(request, env, now, params, url) {
+  const { headers } = await requireAdmin(request, env, now);
+  const query = (url ? url.searchParams.get('q') || '' : '').trim();
+  if (!query || [...query].length > 50) {
+    fail(400, 'invalid_field', 'q 不能为空且不能超过 50 字');
+  }
+  const upstream = 'https://geocoding-api.open-meteo.com/v1/search'
+    + `?name=${encodeURIComponent(query)}&count=10&language=zh&format=json`;
+  let data;
+  try {
+    data = await fetchUpstreamJson(env, null, upstream);
+  } catch (error) {
+    console.error('geocoding upstream failed:', error.message);
+    fail(502, 'upstream_error', '城市搜索服务暂时不可用，请稍后再试');
+  }
+  const results = Array.isArray(data && data.results) ? data.results : [];
+  const cities = results
+    .filter((item) => item && typeof item.name === 'string' && item.name
+      && isValidLatitude(item.latitude) && isValidLongitude(item.longitude))
+    .map((item) => ({
+      name: item.name,
+      admin1: typeof item.admin1 === 'string' ? item.admin1 : null,
+      country: typeof item.country === 'string' ? item.country : null,
+      latitude: item.latitude,
+      longitude: item.longitude,
+    }));
+  return json(cities, 200, headers);
+}
+
+function numOrNull(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+async function readWeatherCache(env) {
+  const row = await env.DB.prepare(
+    'SELECT city_name, latitude, longitude, payload_json, fetched_at, status, error FROM weather_cache WHERE id = ?',
+  ).bind(1).first();
+  if (!row) return null;
+  let payload = null;
+  if (row.payload_json) {
+    try {
+      const parsed = JSON.parse(row.payload_json);
+      if (parsed && typeof parsed === 'object') payload = parsed;
+    } catch {
+      payload = null;
+    }
+  }
+  return { ...row, payload };
+}
+
+// weather_cache 单行 upsert（id 固定 1）。
+async function writeWeatherCache(env, fields) {
   const updated = await env.DB.prepare(
-    'UPDATE settings SET value_json = ?, updated_at = ? WHERE key = ?',
-  ).bind(valueJson, now, 'city_name').run();
+    'UPDATE weather_cache SET city_name = ?, latitude = ?, longitude = ?, payload_json = ?, fetched_at = ?, status = ?, error = ? WHERE id = ?',
+  ).bind(
+    fields.city_name, fields.latitude, fields.longitude, fields.payload_json,
+    fields.fetched_at, fields.status, fields.error, 1,
+  ).run();
   if (!updated.meta || updated.meta.changes !== 1) {
     await env.DB.prepare(
-      'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
-    ).bind('city_name', valueJson, now).run();
+      'INSERT INTO weather_cache (id, city_name, latitude, longitude, payload_json, fetched_at, status, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).bind(
+      1, fields.city_name, fields.latitude, fields.longitude, fields.payload_json,
+      fields.fetched_at, fields.status, fields.error,
+    ).run();
   }
-  return json({ city_name: cityName }, 200, headers);
+}
+
+// 抓取并缓存天气。forecast 失败：保留旧缓存（只更新 status/error），抛错。
+// AQI 失败：存无 AQI 的新数据（us_aqi=null）——天气主体更新优先，
+// 旧 AQI 可能是旧城市/旧时段的，留着比没有更误导。
+export async function refreshWeather(env, now = Date.now(), fetchImpl = null) {
+  const settings = await readSettings(env);
+  const { latitude, longitude } = settings;
+  const forecastUrl = 'https://api.open-meteo.com/v1/forecast'
+    + `?latitude=${latitude}&longitude=${longitude}`
+    + '&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,uv_index'
+    + '&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max'
+    + '&timezone=Asia%2FShanghai&forecast_days=1';
+  const airUrl = 'https://air-quality-api.open-meteo.com/v1/air-quality'
+    + `?latitude=${latitude}&longitude=${longitude}`
+    + '&current=us_aqi&timezone=Asia%2FShanghai&forecast_days=1';
+
+  let forecast;
+  try {
+    forecast = await fetchUpstreamJson(env, fetchImpl, forecastUrl);
+    const current = forecast && forecast.current;
+    if (!current || numOrNull(current.temperature_2m) === null
+      || numOrNull(current.weather_code) === null) {
+      throw new Error('forecast payload missing current temperature/weather_code');
+    }
+  } catch (error) {
+    console.error('weather forecast fetch failed:', error.message);
+    const old = await readWeatherCache(env);
+    await writeWeatherCache(env, {
+      city_name: old ? old.city_name : settings.city_name,
+      latitude: old ? old.latitude : latitude,
+      longitude: old ? old.longitude : longitude,
+      payload_json: old ? old.payload_json : null,
+      fetched_at: old ? old.fetched_at : null,
+      status: 'error',
+      error: String(error.message || error).slice(0, 200),
+    });
+    throw error;
+  }
+
+  let usAqi = null;
+  try {
+    const air = await fetchUpstreamJson(env, fetchImpl, airUrl);
+    usAqi = numOrNull(air && air.current && air.current.us_aqi);
+  } catch (error) {
+    console.error('air quality fetch failed, storing weather without AQI:', error.message);
+  }
+
+  const current = forecast.current;
+  const daily = forecast.daily || {};
+  const dailyFirst = (field) => (Array.isArray(daily[field]) ? numOrNull(daily[field][0]) : null);
+  // 归一化字段：weather_code/us_aqi/is_day 与时钟前端现有口径同名，
+  // 其余用短名；M3 时钟页按此结构消费。降雨概率为今日最大值
+  // （daily precipitation_probability_max），与旧时钟页的当前小时值口径不同。
+  const payload = {
+    city_name: settings.city_name,
+    latitude,
+    longitude,
+    temperature: numOrNull(current.temperature_2m),
+    weather_code: numOrNull(current.weather_code),
+    is_day: numOrNull(current.is_day),
+    humidity: numOrNull(current.relative_humidity_2m),
+    apparent_temperature: numOrNull(current.apparent_temperature),
+    uv_index: numOrNull(current.uv_index),
+    temp_max: dailyFirst('temperature_2m_max'),
+    temp_min: dailyFirst('temperature_2m_min'),
+    precipitation_probability: dailyFirst('precipitation_probability_max'),
+    us_aqi: usAqi,
+    fetched_at: now,
+  };
+  await writeWeatherCache(env, {
+    city_name: settings.city_name,
+    latitude,
+    longitude,
+    payload_json: JSON.stringify(payload),
+    fetched_at: now,
+    status: 'ok',
+    error: null,
+  });
+  return payload;
+}
+
+function weatherResponse(cache, extra = {}) {
+  return {
+    weather: cache ? cache.payload : null,
+    status: cache ? cache.status : null,
+    error: cache ? cache.error : null,
+    fetched_at: cache ? cache.fetched_at : null,
+    ...extra,
+  };
+}
+
+async function getWeather(request, env, now) {
+  const { headers } = await requireAdmin(request, env, now);
+  return json(weatherResponse(await readWeatherCache(env)), 200, headers);
+}
+
+// 手动刷新。限流取舍：距上次成功抓取 <5 分钟且缓存仍是当前城市时，
+// 不打上游、直接回现有缓存并标 refreshed:false（后台按钮友好，
+// 不把正常连点当错误）；刚换城市（缓存坐标与设置不一致）或无缓存
+// 时不受限，保证换城后能立刻拿到新城市天气。上游失败回 502，旧缓存保留。
+async function refreshWeatherEndpoint(request, env, now) {
+  requireCsrfHeader(request);
+  const { headers } = await requireAdmin(request, env, now);
+  const settings = await readSettings(env);
+  const cache = await readWeatherCache(env);
+  const sameCity = cache && cache.payload
+    && cache.latitude === settings.latitude
+    && cache.longitude === settings.longitude;
+  if (sameCity && cache.fetched_at && now - cache.fetched_at < WEATHER_REFRESH_MIN_INTERVAL_MS) {
+    return json(weatherResponse(cache, { refreshed: false, reason: 'rate_limited' }), 200, headers);
+  }
+  try {
+    await refreshWeather(env, now);
+  } catch {
+    fail(502, 'upstream_error', '天气服务暂时不可用，已保留上次数据');
+  }
+  return json(weatherResponse(await readWeatherCache(env), { refreshed: true }), 200, headers);
 }
 
 // ---------- 设备配对 ----------
@@ -916,7 +1165,9 @@ async function markMessageRead(request, env, now, params) {
 async function deviceState(request, env, now, params, url) {
   const device = await requireDevice(request, env, now);
 
-  const cityName = await readCityName(env);
+  const settings = await readSettings(env);
+  const weatherCache = await readWeatherCache(env);
+  const weather = weatherCache ? weatherCache.payload : null;
 
   const rows = await env.DB.prepare(
     `${PUBLICATION_SELECT} ORDER BY p.publish_at DESC, p.created_at DESC, p.id DESC`,
@@ -927,8 +1178,10 @@ async function deviceState(request, env, now, params, url) {
   const active = rows.results.filter((row) => derivedStatus(row, now) === 'active');
   const signature = await sha256Base64Url(JSON.stringify({
     messages: active.map((row) => [row.id, row.pub_updated_at, row.message_updated_at]),
-    city_name: cityName,
-    weather_fetched_at: null, // M5 接入 weather_cache 后填 fetched_at
+    city_name: settings.city_name,
+    latitude: settings.latitude,
+    longitude: settings.longitude,
+    weather_fetched_at: weather ? weather.fetched_at : null
   }));
 
   const since = url ? url.searchParams.get('since') : null;
@@ -950,15 +1203,15 @@ async function deviceState(request, env, now, params, url) {
       publish_at: row.publish_at,
       expires_at: row.expires_at,
     })),
-    weather: null,
-    settings: { city_name: cityName },
+    weather,
+    settings,
     device: { id: device.id, name: device.name },
   });
 }
 
 async function health(request, env, now) {
   await env.DB.prepare('SELECT 1 AS ok').first();
-  return json({ ok: true, server_time: now, version: 'm2' });
+  return json({ ok: true, server_time: now, version: 'm5' });
 }
 
 // ---------- 路由与 CORS ----------
@@ -973,6 +1226,9 @@ const routes = [
   ['POST', /^\/api\/admin\/change-password$/, changePassword],
   ['GET', /^\/api\/admin\/settings$/, getSettings],
   ['PUT', /^\/api\/admin\/settings$/, putSettings],
+  ['GET', /^\/api\/admin\/cities$/, searchCities],
+  ['GET', /^\/api\/admin\/weather$/, getWeather],
+  ['POST', /^\/api\/admin\/weather\/refresh$/, refreshWeatherEndpoint],
   ['POST', /^\/api\/admin\/devices\/claim$/, claimPairing],
   ['GET', /^\/api\/admin\/devices$/, listDevices],
   ['POST', /^\/api\/admin\/devices\/(?<id>[^/]+)\/disable$/,
@@ -1059,4 +1315,14 @@ export async function handleRequest(request, env) {
   }
 }
 
-export default { fetch: handleRequest };
+// cron 每小时抓天气（wrangler.toml [triggers]）。失败只记日志，
+// refreshWeather 已保留旧缓存并记录 status/error，不让定时任务报错刷屏。
+export async function scheduled(event, env, ctx) {
+  try {
+    await refreshWeather(env, Date.now());
+  } catch (error) {
+    console.error('scheduled weather refresh failed:', error.message);
+  }
+}
+
+export default { fetch: handleRequest, scheduled };
