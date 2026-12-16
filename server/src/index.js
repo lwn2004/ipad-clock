@@ -1734,7 +1734,7 @@ function corsHeaders(request, env) {
 
 // nowOverride 仅供测试注入固定时间（提醒的跨天/跨年场景），生产不传。
 export async function handleRequest(request, env, nowOverride = null) {
-  const now = nowOverride === null ? Date.now() : nowOverride;
+  const now = typeof nowOverride === 'number' ? nowOverride : Date.now();
   const url = new URL(request.url);
   const isDeviceApi = url.pathname.startsWith('/api/device/');
   const cors = isDeviceApi ? corsHeaders(request, env) : {};
@@ -1798,4 +1798,5 @@ export async function scheduled(event, env, ctx) {
   }
 }
 
-export default { fetch: handleRequest, scheduled };
+// 不能直接把 handleRequest 当 fetch：运行时第三参是 ctx，会被误当 nowOverride。
+export default { fetch: (request, env) => handleRequest(request, env), scheduled };

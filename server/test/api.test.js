@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { beforeEach, describe, test } from 'node:test';
 
 import { hashPassword, randomPairingCode, timingSafeEqual, verifyPassword } from '../src/crypto.js';
-import { handleRequest, refreshWeather, scheduled } from '../src/index.js';
+import worker, { handleRequest, refreshWeather, scheduled } from '../src/index.js';
 import { FakeD1 } from './fake-d1.js';
 
 const BASE = 'https://clock.linwn.net';
@@ -81,6 +81,14 @@ describe('health and routing', () => {
     const missing = await call('GET', '/api/nope');
     assert.equal(missing.status, 404);
     assert.equal(missing.data.error.code, 'not_found');
+  });
+
+  test('default export fetch ignores runtime ctx (not treated as nowOverride)', async () => {
+    const res = await worker.fetch(
+      new Request(`${BASE}/api/health`), env, { tracing: {}, props: {} },
+    );
+    const data = await res.json();
+    assert.equal(typeof data.server_time, 'number');
   });
 
   test('admin endpoints reject unauthenticated requests', async () => {
