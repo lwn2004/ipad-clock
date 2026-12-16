@@ -25,7 +25,7 @@ function go(name) {
 
 function syncRouteFromHash() {
   const name = location.hash.replace(/^#\//, '') || 'home'
-  route.value = ['home', 'messages', 'reminders', 'devices', 'settings', 'login', 'setup'].includes(name) ? name : 'home'
+  route.value = ['home', 'messages', 'reminders', 'devices', 'logs', 'settings', 'login', 'setup'].includes(name) ? name : 'home'
   // 刷新/后退/前进都走 hashchange，这里统一触发数据加载，
   // 否则页面恢复了但列表是空的。未登录时 loadRouteData 内部会挡住。
   loadRouteData(route.value)
@@ -139,6 +139,7 @@ async function logout() {
 const home = reactive({
   online: 0, devices: 0, unread: 0, unreadCapped: false, loading: false,
   weather: null, weatherRefreshing: false,
+  paused: false, pausedUntil: null, pauseBusy: false, pauseUntilLocal: '',
 })
 
 // WMO 天气代码中文描述，与时钟前端 src/utils/weather.js 同口径。
@@ -164,13 +165,16 @@ async function loadHome() {
     return
   home.loading = true
   try {
-    const [devicesResult, activeResult, weatherResult] = await Promise.all([
+    const [devicesResult, activeResult, weatherResult, settingsResult] = await Promise.all([
       api('/api/admin/devices'),
       // 复用消息列表接口数未读：limit=100，满页时显示 100+。
       // 家庭规模够用，不为一个数字加汇总接口；量大了再加。
       api('/api/admin/messages?status=active&limit=100'),
       api('/api/admin/weather'),
+      api('/api/admin/settings'),
     ])
+    home.paused = Boolean(settingsResult.paused)
+    home.pausedUntil = settingsResult.paused_until ?? null
     home.weather = weatherResult.weather
     home.devices = devicesResult.devices.length
     home.online = devicesResult.devices.filter(d => d.online).length
@@ -198,6 +202,57 @@ async function refreshWeather() {
   }
   finally {
     home.weatherRefreshing = false
+  }
+}
+
+// 暂停/恢复：暂停期间 iPad 只显示时钟天气，消息与提醒不下发。
+// paused_until 为 2100 年哨兵值时表示无限期。
+function pauseUntilText() {
+  if (!home.pausedUntil)
+    return ''
+  return home.pausedUntil >= Date.UTC(2100, 0, 1)
+    ? '无限期，手动恢复前不显示消息与提醒'
+    : `暂停至 ${formatBeijing(home.pausedUntil)} 自动恢复`
+}
+
+async function pauseDisplay(until) {
+  home.pauseBusy = true
+  try {
+    const result = await api('/api/admin/pause', { method: 'POST', body: { until } })
+    home.paused = result.paused
+    home.pausedUntil = result.paused_until
+    showToast('已暂停显示')
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+  finally {
+    home.pauseBusy = false
+  }
+}
+
+function pauseUntilTime() {
+  const until = beijingLocalToEpoch(home.pauseUntilLocal)
+  if (!until) {
+    showToast('先选择恢复时间')
+    return
+  }
+  pauseDisplay(until)
+}
+
+async function resumeDisplay() {
+  home.pauseBusy = true
+  try {
+    const result = await api('/api/admin/resume', { method: 'POST', body: {} })
+    home.paused = result.paused
+    home.pausedUntil = result.paused_until
+    showToast('已恢复显示')
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+  finally {
+    home.pauseBusy = false
   }
 }
 
@@ -811,6 +866,133 @@ async function deleteReminder(item) {
   }
 }
 
+// ---------- 备份 / 恢复 ----------
+const backupBusy = ref(false)
+const restoreBusy = ref(false)
+const restoreInput = ref(null)
+
+// 导出走原生 fetch 拿 Blob 下载（api() 只处理 JSON 响应）。
+async function exportBackup() {
+  backupBusy.value = true
+  try {
+    const response = await fetch('/api/admin/backup')
+    if (!response.ok)
+      throw new Error(`导出失败（${response.status}）`)
+    const disposition = response.headers.get('Content-Disposition') || ''
+    const match = /filename="([^"]+)"/.exec(disposition)
+    const blob = await response.blob()
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = match ? match[1] : 'ipad-clock-backup.json'
+    link.click()
+    URL.revokeObjectURL(url)
+    showToast('备份已导出')
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+  finally {
+    backupBusy.value = false
+  }
+}
+
+async function onRestoreFile(event) {
+  const file = event.target.files && event.target.files[0]
+  event.target.value = ''
+  if (!file)
+    return
+  let backup
+  try {
+    backup = JSON.parse(await file.text())
+  }
+  catch {
+    showToast('备份文件不是合法 JSON')
+    return
+  }
+  if (!window.confirm(
+    '覆盖恢复会清空现有消息、提醒、设置与设备记录并以备份替换，'
+    + '恢复后所有 iPad 需重新配对。确定继续？',
+  )) {
+    return
+  }
+  restoreBusy.value = true
+  try {
+    const result = await api('/api/admin/restore', { method: 'POST', body: backup })
+    showToast(
+      `恢复完成：消息 ${result.counts.messages} 条、提醒 ${result.counts.reminders} 条、`
+      + `设备 ${result.counts.devices} 台（需重新配对）`,
+    )
+    loadSettings()
+    loadHome()
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+  finally {
+    restoreBusy.value = false
+  }
+}
+
+// ---------- 操作日志 ----------
+const LOG_TYPES = [
+  { key: '', label: '全部' },
+  { key: 'login_success', label: '登录成功' },
+  { key: 'login_failure', label: '登录失败' },
+  { key: 'password_change', label: '改密码' },
+  { key: 'message_create', label: '新建消息' },
+  { key: 'message_update', label: '编辑消息' },
+  { key: 'message_cancel', label: '取消消息' },
+  { key: 'message_republish', label: '重新发布' },
+  { key: 'reminder_create', label: '新建提醒' },
+  { key: 'reminder_update', label: '编辑提醒' },
+  { key: 'reminder_delete', label: '删除提醒' },
+  { key: 'preset_enable', label: '启用预置' },
+  { key: 'preset_disable', label: '停用预置' },
+  { key: 'device_claim', label: '设备配对' },
+  { key: 'device_disable', label: '禁用设备' },
+  { key: 'device_enable', label: '启用设备' },
+  { key: 'settings_update', label: '设置变更' },
+  { key: 'pause', label: '暂停' },
+  { key: 'resume', label: '恢复' },
+  { key: 'backup_export', label: '导出备份' },
+  { key: 'restore', label: '恢复备份' },
+  { key: 'weather_refresh_failed', label: '天气抓取失败' },
+]
+const logType = ref('')
+const logList = ref([])
+const logCursor = ref(null)
+const logsLoading = ref(false)
+
+function logTypeLabel(type) {
+  const found = LOG_TYPES.find(item => item.key === type)
+  return found ? found.label : type
+}
+
+async function loadLogs(reset = true) {
+  logsLoading.value = true
+  try {
+    const params = new URLSearchParams({ limit: '30' })
+    if (logType.value)
+      params.set('type', logType.value)
+    if (!reset && logCursor.value)
+      params.set('cursor', logCursor.value)
+    const result = await api(`/api/admin/logs?${params}`)
+    logList.value = reset ? result.logs : [...logList.value, ...result.logs]
+    logCursor.value = result.next_cursor
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+  finally {
+    logsLoading.value = false
+  }
+}
+
+function switchLogType() {
+  loadLogs(true)
+}
+
 // 路由数据加载统一入口：navigate、hashchange（刷新/后退）、首次进入、
 // 登录后都走这里。未初始化/未登录不加载受保护数据；同一页已有加载
 // 在进行时跳过，避免 navigate 改 hash 触发 hashchange 造成重复请求。
@@ -825,6 +1007,8 @@ function loadRouteData(name) {
     loadReminders()
   else if (name === 'devices' && !devicesLoading.value)
     loadDevices()
+  else if (name === 'logs' && !logsLoading.value)
+    loadLogs(true)
   else if (name === 'settings' && !settingsLoading.value)
     loadSettings()
 }
@@ -903,6 +1087,30 @@ function navigate(name) {
             <span class="muted">未读消息</span>
           </section>
         </div>
+        <section class="card">
+          <div class="row between">
+            <h3>显示暂停</h3>
+            <span class="badge" :data-status="home.paused ? 'scheduled' : 'active'">
+              {{ home.paused ? '暂停中' : '正常显示' }}
+            </span>
+          </div>
+          <template v-if="home.paused">
+            <p class="muted">{{ pauseUntilText() }}。时钟与天气照常显示。</p>
+            <button class="primary" :disabled="home.pauseBusy" @click="resumeDisplay">
+              {{ home.pauseBusy ? '恢复中…' : '立即恢复' }}
+            </button>
+          </template>
+          <template v-else>
+            <p class="muted">暂停期间 iPad 只显示时钟与天气，不显示消息与提醒；恢复后未过期的继续显示。</p>
+            <label>恢复时间（北京时间，可选）
+              <input v-model="home.pauseUntilLocal" type="datetime-local">
+            </label>
+            <div class="row">
+              <button :disabled="home.pauseBusy" @click="pauseUntilTime">暂停到该时间</button>
+              <button :disabled="home.pauseBusy" @click="pauseDisplay(null)">无限期暂停</button>
+            </div>
+          </template>
+        </section>
         <section class="card weather-card">
           <div class="row between">
             <h3>天气</h3>
@@ -1260,6 +1468,33 @@ function navigate(name) {
         <button class="ghost block" :disabled="devicesLoading" @click="loadDevices">刷新</button>
       </main>
 
+      <!-- 日志 -->
+      <main v-else-if="route === 'logs'" class="page">
+        <h2>操作日志</h2>
+        <label>类型筛选
+          <select v-model="logType" @change="switchLogType">
+            <option v-for="item in LOG_TYPES" :key="item.key" :value="item.key">
+              {{ item.label }}
+            </option>
+          </select>
+        </label>
+        <p v-if="logsLoading && !logList.length" class="muted">加载中…</p>
+        <p v-else-if="!logList.length" class="muted">暂无日志</p>
+        <section v-for="log in logList" :key="log.id" class="card log-card">
+          <div class="row between">
+            <strong>{{ logTypeLabel(log.type) }}</strong>
+            <span class="muted small">{{ formatBeijing(log.created_at) }}</span>
+          </div>
+          <p class="muted">{{ log.detail }}</p>
+        </section>
+        <button
+          v-if="logCursor" class="ghost block" :disabled="logsLoading"
+          @click="loadLogs(false)"
+        >
+          {{ logsLoading ? '加载中…' : '加载更多' }}
+        </button>
+      </main>
+
       <!-- 设置 -->
       <main v-else-if="route === 'settings'" class="page">
         <h2>设置</h2>
@@ -1289,6 +1524,25 @@ function navigate(name) {
           <p class="muted small">点选搜索结果即保存并立即刷新天气；所有 iPad 共用同一城市。</p>
         </section>
         <section class="card form-card">
+          <h3>备份与恢复</h3>
+          <p class="muted small">
+            备份含消息、提醒、设置与设备记录，不含密码与设备令牌。
+            覆盖恢复后所有 iPad 需重新配对。
+          </p>
+          <div class="row">
+            <button :disabled="backupBusy" @click="exportBackup">
+              {{ backupBusy ? '导出中…' : '导出备份' }}
+            </button>
+            <button :disabled="restoreBusy" @click="restoreInput && restoreInput.click()">
+              {{ restoreBusy ? '恢复中…' : '从备份恢复' }}
+            </button>
+          </div>
+          <input
+            ref="restoreInput" type="file" accept="application/json,.json"
+            class="hidden-file" @change="onRestoreFile"
+          >
+        </section>
+        <section class="card form-card">
           <h3>修改密码</h3>
           <label>当前密码
             <input v-model="passwordForm.current" type="password" autocomplete="current-password">
@@ -1312,6 +1566,7 @@ function navigate(name) {
         <button :class="{ active: route === 'messages' }" @click="navigate('messages')">消息</button>
         <button :class="{ active: route === 'reminders' }" @click="navigate('reminders')">提醒</button>
         <button :class="{ active: route === 'devices' }" @click="navigate('devices')">设备</button>
+        <button :class="{ active: route === 'logs' }" @click="navigate('logs')">日志</button>
         <button :class="{ active: route === 'settings' }" @click="navigate('settings')">设置</button>
       </nav>
     </template>

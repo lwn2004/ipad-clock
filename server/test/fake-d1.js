@@ -18,6 +18,7 @@ const UNIQUE_KEYS = {
   reminders: ['id', 'preset_key'],
   // 复合主键用数组表示
   reminder_reads: [['reminder_id', 'occurrence_date']],
+  audit_logs: ['id'],
 };
 
 function parseValue(token, bindings, cursor) {
@@ -83,7 +84,7 @@ class FakeStatement {
       const row = {};
       columns.forEach((column, i) => { row[column] = values[i]; });
       const rows = this.db.table(table);
-      if (table === 'login_attempts' && row.id === undefined) {
+      if ((table === 'login_attempts' || table === 'audit_logs') && row.id === undefined) {
         row.id = rows.length ? Math.max(...rows.map((r) => r.id)) + 1 : 1;
       }
       for (const key of UNIQUE_KEYS[table] || []) {
@@ -254,5 +255,18 @@ export class FakeD1 {
 
   prepare(sql) {
     return new FakeStatement(this, sql);
+  }
+
+  // 模拟 D1 batch 事务：任一语句失败整体回滚到调用前快照。
+  async batch(statements) {
+    const snapshot = JSON.parse(JSON.stringify(this.tables));
+    try {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      return results;
+    } catch (error) {
+      this.tables = snapshot;
+      throw error;
+    }
   }
 }

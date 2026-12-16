@@ -6,7 +6,8 @@ Cloudflare Worker + D1，纯 JS ES modules、零运行时依赖。
 范围：健康检查、管理员初始化/登录/登出/改密码、设备配对
 （申请 → 管理员认领 → 设备一次性领取令牌）、设备列表/禁用/启用、
 消息发布/预约/过期/取消/重新发布/已读、设备状态轮询与状态签名、
-天气（Open-Meteo 服务端每小时抓取缓存，state 下发）。
+天气（Open-Meteo 服务端每小时抓取缓存，state 下发）、
+日期提醒（二期）、暂停/恢复、备份导出/覆盖恢复、操作日志（三期）。
 后台管理界面在 `admin/`（Vue 3），构建产物由本 Worker 静态资源托管，
 打开 `https://clock.linwn.net/` 即后台。
 
@@ -59,7 +60,7 @@ npm run deploy
 
 ```bash
 curl https://clock.linwn.net/api/health
-# {"ok":true,"server_time":...,"version":"reminders"}
+# {"ok":true,"server_time":...,"version":"phase3"}
 ```
 
 **上线前必须在 iPad 2 真机打开 `https://clock.linwn.net/api/health`**
@@ -115,7 +116,7 @@ npx wrangler secret put SETUP_TOKEN
 | POST | `/api/admin/logout` | 会话 Cookie + `X-Requested-With` | 登出 |
 | GET | `/api/admin/me` | 会话 Cookie | 当前管理员 |
 | POST | `/api/admin/change-password` | 会话 + CSRF 头 | 改密码，撤销其他会话 |
-| GET | `/api/admin/settings` | 会话 | 读设置（city_name/latitude/longitude，默认广州） |
+| GET | `/api/admin/settings` | 会话 | 读设置（city_name/latitude/longitude 默认广州，含 paused/paused_until） |
 | PUT | `/api/admin/settings` | 会话 + CSRF 头 | 写城市三字段（可部分传、整组落库；经纬度范围校验） |
 | GET | `/api/admin/cities?q=` | 会话 | 城市搜索（代理 Open-Meteo Geocoding，只回名称/省/国家/经纬度） |
 | GET | `/api/admin/weather` | 会话 | 当前天气缓存（无缓存 `weather:null`，含 status/error） |
@@ -141,7 +142,12 @@ npx wrangler secret put SETUP_TOKEN
 | POST | `/api/admin/reminders/presets/:key/enable` | 会话 + CSRF 头 | 启用预置（防重复，可带 `advance_days`） |
 | POST | `/api/admin/reminders/presets/:key/disable` | 会话 + CSRF 头 | 停用预置（保留行与已读，幂等） |
 | POST | `/api/device/reminders/:id/read` | 设备令牌 | 标记本次提醒已读（body 带 `occurrence_date`，幂等） |
-| GET | `/api/device/state?since=<签名>` | 设备令牌 | 轮询状态（消息/提醒/天气），签名未变回 `changed:false` |
+| POST | `/api/admin/pause` | 会话 + CSRF 头 | 全局暂停（`{until: epoch}` 到时自动恢复，`{until:null}`/不传=无限期） |
+| POST | `/api/admin/resume` | 会话 + CSRF 头 | 恢复显示 |
+| GET | `/api/admin/backup` | 会话 | 下载备份 JSON（不含密码/令牌哈希/配对码/天气缓存） |
+| POST | `/api/admin/restore` | 会话 + CSRF 头 | 覆盖恢复（body 为备份 JSON，上限 5MB，先校验后 batch 事务写入） |
+| GET | `/api/admin/logs?type=&limit=&cursor=` | 会话 | 操作日志倒序分页（可按类型筛选） |
+| GET | `/api/device/state?since=<签名>` | 设备令牌 | 轮询状态（消息/提醒/天气/暂停），签名未变回 `changed:false` |
 
 消息字段（创建/编辑）：
 
@@ -222,6 +228,33 @@ npx wrangler secret put SETUP_TOKEN
   state 接口会查 reminders 表，表不存在时轮询会 500。
   `npm run db:migrate:remote` 会按序应用未执行的迁移。
 - 回滚时旧代码不查新表，多出的表无害；不要先部署代码后补迁移。
+
+暂停/备份/日志（三期，迁移 `0003_logs.sql`）：
+
+- 暂停存 settings 的 `paused_until`：null=未暂停、未来 epoch=暂停到
+  该时刻、2100-01-01 哨兵值=无限期。暂停期间 state 的 `messages`/
+  `reminders` 为空数组并带 `paused:true`、`paused_until`，天气/设置
+  照常；签名纳入暂停状态，切换/到期即时变化。预约/过期照常流转，
+  恢复后未过期未读继续显示；已读接口暂停期间仍可执行。
+  后台读暂停状态走 `GET /api/admin/settings` 的 `paused`/`paused_until`。
+- 备份结构 `{version:1, exported_at, settings, messages,
+  message_publications, message_reads, reminders, reminder_reads,
+  devices}`；devices 只含 id/name/status/created_at/last_seen_at。
+  恢复先完整校验（version、字段、引用完整性、各表 ≤10000 行、
+  preset_key 唯一且为已知预置），不合法 400 `invalid_backup` 且
+  不改现有数据；合法后一个 D1 batch 清空重写业务表（事务回滚）。
+  已读记录引用不存在的 device_id 时置空保留已读事实。
+  管理员账号/会话/日志不动；设备写入随机不可用 token_hash，
+  旧令牌失效需重新配对；配对码与天气缓存一并清空。
+- 操作日志 `audit_logs`：登录成功/失败、改密码、消息与提醒增删改、
+  预置开关、设备配对/禁用/启用、设置变更、暂停/恢复、备份导出/
+  恢复、天气抓取失败。detail 为中文简述，不含密码令牌；
+  写日志失败不阻塞主流程。保留 1 年。
+- 每小时 cron 顺带清理：日志 >1 年、过期会话、过期配对码、
+  登录尝试记录 >30 天。
+- 部署顺序：先应用迁移 `0003_logs.sql` 再部署新 Worker
+  （`npm run db:migrate:remote` 按序应用）。日志写入本身有容错，
+  迁移未应用时主流程不受影响，但日志接口会 500，仍须先迁移。
 
 安全约定：
 
