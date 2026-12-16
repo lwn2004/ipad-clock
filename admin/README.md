@@ -1,0 +1,25 @@
+# ipad-clock admin（后台管理界面）
+
+Vue 3 + Vite，手写 CSS，移动优先。构建产物由 Cloudflare Worker
+静态资源托管，与 API 同源（`https://clock.linwn.net/` 打开即后台）。
+
+## 开发与构建
+
+```bash
+cd admin
+npm install
+npm test        # 北京时间工具函数测试
+npm run dev     # 本地开发，/api 代理到 localhost:8787（wrangler dev）
+npm run build   # 产物输出到 admin/dist（已 gitignore）
+```
+
+部署：先 `npm run build`，再在 `server/` 执行 `npx wrangler deploy`，
+wrangler 会按 `server/wrangler.toml` 的 `[assets]` 配置自动上传
+`admin/dist`。路由用 hash 路由（`#/messages` 等），不依赖服务端
+fallback；assets 的 `not_found_handling = "single-page-application"`
+作为双保险。
+
+页面：首次设置（SETUP_TOKEN + 设管理员密码）、登录、首页
+（设备在线/未读数）、消息（筛选/新建/编辑/取消/重新发布/模拟预览）、
+设备（配对码认领/禁用/启用）、设置（城市名/改密码/退出）。
+所有时间输入与显示按北京时间（Asia/Shanghai）处理。

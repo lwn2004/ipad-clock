@@ -1,0 +1,858 @@
+<script setup>
+import { computed, onMounted, reactive, ref } from 'vue'
+import { api, setUnauthorizedHandler } from './api.js'
+import { beijingLocalToEpoch, epochToBeijingLocal, formatAgo, formatBeijing } from './time.js'
+
+// 路由：hash 路由（#/messages 等）。选它是因为不依赖服务端 fallback、
+// 深链刷新永远落在 index.html；assets 的 SPA fallback 只是双保险。
+const route = ref('home')
+const booting = ref(true)
+const initialized = ref(true)
+const user = ref(null)
+const toast = ref('')
+let toastTimer = null
+
+function showToast(message) {
+  toast.value = message
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { toast.value = '' }, 3000)
+}
+
+function go(name) {
+  route.value = name
+  location.hash = `#/${name}`
+}
+
+function syncRouteFromHash() {
+  const name = location.hash.replace(/^#\//, '') || 'home'
+  route.value = ['home', 'messages', 'devices', 'settings', 'login', 'setup'].includes(name) ? name : 'home'
+}
+
+setUnauthorizedHandler(() => {
+  user.value = null
+  go(initialized.value ? 'login' : 'setup')
+})
+
+onMounted(async () => {
+  syncRouteFromHash()
+  window.addEventListener('hashchange', syncRouteFromHash)
+  try {
+    const status = await api('/api/admin/bootstrap-status')
+    initialized.value = status.initialized
+    if (!status.initialized) {
+      go('setup')
+      return
+    }
+    const me = await api('/api/admin/me')
+    user.value = me.username
+    if (route.value === 'login' || route.value === 'setup')
+      go('home')
+    loadHome()
+  }
+  catch {
+    if (initialized.value)
+      go('login')
+  }
+  finally {
+    booting.value = false
+  }
+})
+
+// ---------- 首次设置 / 登录 ----------
+const setupForm = reactive({ token: '', password: '', confirm: '' })
+const setupError = ref('')
+const setupBusy = ref(false)
+
+async function submitSetup() {
+  setupError.value = ''
+  if (setupForm.password.length < 8) {
+    setupError.value = '密码至少 8 位'
+    return
+  }
+  if (setupForm.password !== setupForm.confirm) {
+    setupError.value = '两次输入的密码不一致'
+    return
+  }
+  setupBusy.value = true
+  try {
+    await api('/api/admin/bootstrap', {
+      method: 'POST',
+      body: { password: setupForm.password },
+      headers: { 'X-Setup-Token': setupForm.token.trim() },
+    })
+    initialized.value = true
+    setupForm.token = ''
+    setupForm.password = ''
+    setupForm.confirm = ''
+    showToast('管理员已创建，请登录。记得删除 SETUP_TOKEN secret')
+    go('login')
+  }
+  catch (error) {
+    setupError.value = error.message
+  }
+  finally {
+    setupBusy.value = false
+  }
+}
+
+const loginForm = reactive({ username: 'admin', password: '' })
+const loginError = ref('')
+const loginBusy = ref(false)
+
+async function submitLogin() {
+  loginError.value = ''
+  loginBusy.value = true
+  try {
+    const result = await api('/api/admin/login', {
+      method: 'POST',
+      body: { username: loginForm.username.trim(), password: loginForm.password },
+    })
+    user.value = result.username
+    loginForm.password = ''
+    go('home')
+    loadHome()
+  }
+  catch (error) {
+    loginError.value = error.message
+  }
+  finally {
+    loginBusy.value = false
+  }
+}
+
+async function logout() {
+  try {
+    await api('/api/admin/logout', { method: 'POST' })
+  }
+  catch {
+    // 会话已失效也按退出处理
+  }
+  user.value = null
+  go('login')
+}
+
+// ---------- 首页 ----------
+const home = reactive({ online: 0, devices: 0, unread: 0, unreadCapped: false, loading: false })
+
+async function loadHome() {
+  if (!user.value)
+    return
+  home.loading = true
+  try {
+    const [devicesResult, activeResult] = await Promise.all([
+      api('/api/admin/devices'),
+      // 复用消息列表接口数未读：limit=100，满页时显示 100+。
+      // 家庭规模够用，不为一个数字加汇总接口；量大了再加。
+      api('/api/admin/messages?status=active&limit=100'),
+    ])
+    home.devices = devicesResult.devices.length
+    home.online = devicesResult.devices.filter(d => d.online).length
+    home.unread = activeResult.publications.length
+    home.unreadCapped = Boolean(activeResult.next_cursor)
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+  finally {
+    home.loading = false
+  }
+}
+
+// ---------- 消息 ----------
+const STATUS_TABS = [
+  { key: '', label: '全部' },
+  { key: 'active', label: '显示中' },
+  { key: 'scheduled', label: '预约中' },
+  { key: 'read', label: '已读' },
+  { key: 'expired', label: '已过期' },
+  { key: 'cancelled', label: '已取消' },
+]
+const STATUS_LABELS = { active: '显示中', scheduled: '预约中', read: '已读', expired: '已过期', cancelled: '已取消' }
+const FONT_SIZES = [
+  { key: 's', label: '小', preview: 20 },
+  { key: 'm', label: '中', preview: 28 },
+  { key: 'l', label: '大', preview: 38 },
+  { key: 'xl', label: '特大', preview: 50 },
+]
+const COLORS = ['#ffffff', '#ffd60a', '#ff9f0a', '#ff453a', '#30d158', '#64d2ff', '#ff6482']
+
+const msgTab = ref('')
+const msgList = ref([])
+const msgCursor = ref(null)
+const msgLoading = ref(false)
+
+async function loadMessages(reset = true) {
+  msgLoading.value = true
+  try {
+    const params = new URLSearchParams({ limit: '20' })
+    if (msgTab.value)
+      params.set('status', msgTab.value)
+    if (!reset && msgCursor.value)
+      params.set('cursor', msgCursor.value)
+    const result = await api(`/api/admin/messages?${params}`)
+    msgList.value = reset ? result.publications : [...msgList.value, ...result.publications]
+    msgCursor.value = result.next_cursor
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+  finally {
+    msgLoading.value = false
+  }
+}
+
+function switchTab(key) {
+  msgTab.value = key
+  loadMessages(true)
+}
+
+// 消息表单：mode = create | edit | republish
+const formVisible = ref(false)
+const formMode = ref('create')
+const formId = ref(null)
+const formError = ref('')
+const formBusy = ref(false)
+const form = reactive({
+  title: '',
+  body: '',
+  font_size: 'm',
+  color: '#ffffff',
+  align: 'center',
+  bold: false,
+  publishMode: 'now', // now | scheduled
+  publishLocal: '',
+  expireMode: 'never', // never | duration | at
+  durationMinutes: 60,
+  expireLocal: '',
+  originalStatus: '',
+})
+
+function resetForm() {
+  Object.assign(form, {
+    title: '',
+    body: '',
+    font_size: 'm',
+    color: '#ffffff',
+    align: 'center',
+    bold: false,
+    publishMode: 'now',
+    publishLocal: epochToBeijingLocal(Date.now() + 60 * 60 * 1000),
+    expireMode: 'never',
+    durationMinutes: 60,
+    expireLocal: epochToBeijingLocal(Date.now() + 24 * 60 * 60 * 1000),
+    originalStatus: '',
+  })
+  formError.value = ''
+}
+
+function openCreate() {
+  formMode.value = 'create'
+  formId.value = null
+  resetForm()
+  formVisible.value = true
+}
+
+function fillFormFrom(pub) {
+  resetForm()
+  Object.assign(form, {
+    title: pub.title,
+    body: pub.body,
+    font_size: pub.font_size,
+    color: pub.color,
+    align: pub.align,
+    bold: pub.bold,
+    originalStatus: pub.status,
+  })
+  if (pub.status === 'scheduled') {
+    form.publishMode = 'scheduled'
+    form.publishLocal = epochToBeijingLocal(pub.publish_at)
+  }
+  if (pub.expires_at) {
+    form.expireMode = 'at'
+    form.expireLocal = epochToBeijingLocal(pub.expires_at)
+  }
+}
+
+function openEdit(pub) {
+  formMode.value = 'edit'
+  formId.value = pub.id
+  fillFormFrom(pub)
+  formVisible.value = true
+}
+
+function openRepublish(pub) {
+  formMode.value = 'republish'
+  formId.value = pub.id
+  fillFormFrom(pub)
+  form.publishMode = 'now'
+  form.expireMode = 'never'
+  formVisible.value = true
+}
+
+const previewFontSize = computed(() => FONT_SIZES.find(f => f.key === form.font_size)?.preview || 28)
+const titleCount = computed(() => [...form.title].length)
+const bodyCount = computed(() => [...form.body].length)
+
+function buildSchedulePayload() {
+  const payload = {}
+  // 编辑显示中消息时发布时间已过，不能再传 publish_at（服务端拒绝过去时间）
+  const keepPublish = formMode.value === 'edit' && form.originalStatus === 'active'
+  if (!keepPublish && form.publishMode === 'scheduled') {
+    const epoch = beijingLocalToEpoch(form.publishLocal)
+    if (epoch === null)
+      throw new Error('发布时间不合法')
+    if (epoch <= Date.now())
+      throw new Error('预约发布时间必须是未来时间（北京时间）')
+    payload.publish_at = epoch
+  }
+  if (form.expireMode === 'duration') {
+    const minutes = Number(form.durationMinutes)
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 43200)
+      throw new Error('有效时长需为 1–43200 分钟的整数')
+    payload.duration_minutes = minutes
+  }
+  else if (form.expireMode === 'at') {
+    const epoch = beijingLocalToEpoch(form.expireLocal)
+    if (epoch === null)
+      throw new Error('过期时间不合法')
+    payload.expires_at = epoch
+  }
+  else if (formMode.value === 'edit') {
+    payload.expires_at = null
+  }
+  return payload
+}
+
+async function submitMessage() {
+  formError.value = ''
+  if (titleCount.value > 40) {
+    formError.value = '标题不能超过 40 字'
+    return
+  }
+  if (bodyCount.value > 200) {
+    formError.value = '正文不能超过 200 字'
+    return
+  }
+  if (!form.title.trim() && !form.body.trim()) {
+    formError.value = '标题和正文至少填一项'
+    return
+  }
+  let schedule
+  try {
+    schedule = buildSchedulePayload()
+  }
+  catch (error) {
+    formError.value = error.message
+    return
+  }
+  formBusy.value = true
+  try {
+    if (formMode.value === 'create') {
+      await api('/api/admin/messages', {
+        method: 'POST',
+        body: {
+          title: form.title,
+          body: form.body,
+          font_size: form.font_size,
+          color: form.color,
+          align: form.align,
+          bold: form.bold,
+          ...schedule,
+        },
+      })
+      showToast('消息已发布')
+    }
+    else if (formMode.value === 'edit') {
+      await api(`/api/admin/messages/${formId.value}`, {
+        method: 'PATCH',
+        body: {
+          title: form.title,
+          body: form.body,
+          font_size: form.font_size,
+          color: form.color,
+          align: form.align,
+          bold: form.bold,
+          ...schedule,
+        },
+      })
+      showToast('消息已更新')
+    }
+    else {
+      // 重新发布只带时间参数，内容沿用原消息（表单里内容只读预览）
+      await api(`/api/admin/messages/${formId.value}/republish`, {
+        method: 'POST',
+        body: schedule,
+      })
+      showToast('已重新发布')
+    }
+    formVisible.value = false
+    loadMessages(true)
+    loadHome()
+  }
+  catch (error) {
+    formError.value = error.message
+  }
+  finally {
+    formBusy.value = false
+  }
+}
+
+async function cancelMessage(pub) {
+  if (!window.confirm('确定取消这条消息？取消后 iPad 不再显示。'))
+    return
+  try {
+    await api(`/api/admin/messages/${pub.id}/cancel`, { method: 'POST' })
+    showToast('已取消')
+    loadMessages(true)
+    loadHome()
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+}
+
+// ---------- 设备 ----------
+const devices = ref([])
+const devicesLoading = ref(false)
+const claimForm = reactive({ code: '', name: '' })
+const claimError = ref('')
+const claimBusy = ref(false)
+
+async function loadDevices() {
+  devicesLoading.value = true
+  try {
+    const result = await api('/api/admin/devices')
+    devices.value = result.devices
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+  finally {
+    devicesLoading.value = false
+  }
+}
+
+async function submitClaim() {
+  claimError.value = ''
+  if (!claimForm.code.trim() || !claimForm.name.trim()) {
+    claimError.value = '配对码和设备名都要填'
+    return
+  }
+  claimBusy.value = true
+  try {
+    await api('/api/admin/devices/claim', {
+      method: 'POST',
+      body: { code: claimForm.code.trim(), device_name: claimForm.name.trim() },
+    })
+    claimForm.code = ''
+    claimForm.name = ''
+    showToast('认领成功，iPad 领取令牌后即完成配对')
+    loadDevices()
+    loadHome()
+  }
+  catch (error) {
+    claimError.value = error.message
+  }
+  finally {
+    claimBusy.value = false
+  }
+}
+
+async function toggleDevice(device) {
+  const action = device.status === 'disabled' ? 'enable' : 'disable'
+  if (action === 'disable' && !window.confirm(`确定禁用「${device.name}」？禁用后它不能再获取消息。`))
+    return
+  try {
+    await api(`/api/admin/devices/${device.id}/${action}`, { method: 'POST' })
+    showToast(action === 'disable' ? '设备已禁用' : '设备已启用')
+    loadDevices()
+    loadHome()
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+}
+
+// ---------- 设置 ----------
+const cityName = ref('')
+const cityBusy = ref(false)
+const passwordForm = reactive({ current: '', next: '', confirm: '' })
+const passwordError = ref('')
+const passwordBusy = ref(false)
+
+async function loadSettings() {
+  try {
+    const result = await api('/api/admin/settings')
+    cityName.value = result.city_name
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+}
+
+async function submitCity() {
+  cityBusy.value = true
+  try {
+    const result = await api('/api/admin/settings', {
+      method: 'PUT',
+      body: { city_name: cityName.value },
+    })
+    cityName.value = result.city_name
+    showToast('城市已保存')
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+  finally {
+    cityBusy.value = false
+  }
+}
+
+async function submitPassword() {
+  passwordError.value = ''
+  if (passwordForm.next.length < 8) {
+    passwordError.value = '新密码至少 8 位'
+    return
+  }
+  if (passwordForm.next !== passwordForm.confirm) {
+    passwordError.value = '两次输入的新密码不一致'
+    return
+  }
+  passwordBusy.value = true
+  try {
+    await api('/api/admin/change-password', {
+      method: 'POST',
+      body: { current_password: passwordForm.current, new_password: passwordForm.next },
+    })
+    passwordForm.current = ''
+    passwordForm.next = ''
+    passwordForm.confirm = ''
+    showToast('密码已修改，其他设备的登录已失效')
+  }
+  catch (error) {
+    passwordError.value = error.message
+  }
+  finally {
+    passwordBusy.value = false
+  }
+}
+
+function navigate(name) {
+  go(name)
+  if (name === 'home')
+    loadHome()
+  if (name === 'messages')
+    loadMessages(true)
+  if (name === 'devices')
+    loadDevices()
+  if (name === 'settings')
+    loadSettings()
+}
+</script>
+
+<template>
+  <div class="app">
+    <div v-if="toast" class="toast">{{ toast }}</div>
+
+    <main v-if="booting" class="center-page">
+      <p class="muted">加载中…</p>
+    </main>
+
+    <!-- 首次设置 -->
+    <main v-else-if="route === 'setup'" class="center-page">
+      <section class="card auth-card">
+        <h1>首次设置</h1>
+        <p class="muted">
+          创建管理员账号（用户名固定 admin）。初始化令牌是部署时设置的
+          SETUP_TOKEN secret，创建成功后请到 Cloudflare 删除该 secret。
+        </p>
+        <label>初始化令牌
+          <input v-model="setupForm.token" type="password" autocomplete="off" placeholder="SETUP_TOKEN">
+        </label>
+        <label>管理员密码（至少 8 位）
+          <input v-model="setupForm.password" type="password" autocomplete="new-password">
+        </label>
+        <label>再次输入密码
+          <input v-model="setupForm.confirm" type="password" autocomplete="new-password" @keyup.enter="submitSetup">
+        </label>
+        <p v-if="setupError" class="error">{{ setupError }}</p>
+        <button class="primary block" :disabled="setupBusy" @click="submitSetup">
+          {{ setupBusy ? '创建中…' : '创建管理员' }}
+        </button>
+      </section>
+    </main>
+
+    <!-- 登录 -->
+    <main v-else-if="route === 'login' || !user" class="center-page">
+      <section class="card auth-card">
+        <h1>iPad 时钟看板</h1>
+        <p class="muted">管理员登录</p>
+        <label>用户名
+          <input v-model="loginForm.username" autocomplete="username">
+        </label>
+        <label>密码
+          <input v-model="loginForm.password" type="password" autocomplete="current-password" @keyup.enter="submitLogin">
+        </label>
+        <p v-if="loginError" class="error">{{ loginError }}</p>
+        <button class="primary block" :disabled="loginBusy" @click="submitLogin">
+          {{ loginBusy ? '登录中…' : '登录' }}
+        </button>
+      </section>
+    </main>
+
+    <template v-else>
+      <header class="topbar">
+        <strong>iPad 时钟看板</strong>
+        <span class="muted">{{ user }}</span>
+      </header>
+
+      <!-- 首页 -->
+      <main v-if="route === 'home'" class="page">
+        <div class="stat-grid">
+          <section class="card stat">
+            <span class="stat-num">{{ home.online }}/{{ home.devices }}</span>
+            <span class="muted">设备在线 / 总数</span>
+          </section>
+          <section class="card stat">
+            <span class="stat-num">{{ home.unread }}{{ home.unreadCapped ? '+' : '' }}</span>
+            <span class="muted">未读消息</span>
+          </section>
+          <section class="card stat">
+            <span class="stat-num">—</span>
+            <span class="muted">天气状态（M5 接入）</span>
+          </section>
+        </div>
+        <div class="quick-grid">
+          <button class="primary" @click="navigate('messages'); openCreate()">发消息</button>
+          <button @click="navigate('devices')">设备管理</button>
+          <button @click="navigate('settings')">设置</button>
+        </div>
+        <button class="ghost" :disabled="home.loading" @click="loadHome">刷新状态</button>
+      </main>
+
+      <!-- 消息 -->
+      <main v-else-if="route === 'messages'" class="page">
+        <div class="row between">
+          <h2>消息</h2>
+          <button class="primary" @click="openCreate">新建消息</button>
+        </div>
+        <div class="tabs">
+          <button
+            v-for="tab in STATUS_TABS" :key="tab.key"
+            :class="{ active: msgTab === tab.key }"
+            @click="switchTab(tab.key)"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
+
+        <section v-if="formVisible" class="card form-card">
+          <h3>{{ formMode === 'create' ? '新建消息' : formMode === 'edit' ? '编辑消息' : '重新发布' }}</h3>
+          <label>标题 <span class="muted">{{ titleCount }}/40</span>
+            <input v-model="form.title" :disabled="formMode === 'republish'" placeholder="可空">
+          </label>
+          <label>正文 <span class="muted">{{ bodyCount }}/200</span>
+            <textarea v-model="form.body" :disabled="formMode === 'republish'" rows="4" placeholder="支持换行"></textarea>
+          </label>
+          <div class="field">
+            <span class="field-label">字号</span>
+            <div class="segmented">
+              <button
+                v-for="f in FONT_SIZES" :key="f.key"
+                :class="{ active: form.font_size === f.key }"
+                :disabled="formMode === 'republish'"
+                @click="form.font_size = f.key"
+              >
+                {{ f.label }}
+              </button>
+            </div>
+          </div>
+          <div class="field">
+            <span class="field-label">颜色</span>
+            <div class="colors">
+              <button
+                v-for="c in COLORS" :key="c"
+                class="swatch" :class="{ active: form.color === c }"
+                :style="{ background: c }"
+                :disabled="formMode === 'republish'"
+                :aria-label="c"
+                @click="form.color = c"
+              />
+            </div>
+          </div>
+          <div class="field">
+            <span class="field-label">对齐 / 加粗</span>
+            <div class="segmented">
+              <button :class="{ active: form.align === 'left' }" :disabled="formMode === 'republish'" @click="form.align = 'left'">左</button>
+              <button :class="{ active: form.align === 'center' }" :disabled="formMode === 'republish'" @click="form.align = 'center'">中</button>
+              <button :class="{ active: form.align === 'right' }" :disabled="formMode === 'republish'" @click="form.align = 'right'">右</button>
+              <button :class="{ active: form.bold }" :disabled="formMode === 'republish'" @click="form.bold = !form.bold"><strong>B</strong></button>
+            </div>
+          </div>
+
+          <!-- 预览：后台内模拟 iPad 消息模式；M3 时钟页接入后换 iframe 真实页 -->
+          <div class="preview">
+            <div
+              class="preview-message"
+              :style="{
+                color: form.color,
+                textAlign: form.align,
+                fontWeight: form.bold ? 700 : 400,
+                fontSize: `${previewFontSize}px`,
+              }"
+            >
+              <div v-if="form.title" class="preview-title">{{ form.title }}</div>
+              <div class="preview-body">{{ form.body || '消息预览' }}</div>
+            </div>
+            <div class="preview-clock">18:30</div>
+            <div class="preview-read">长按已读</div>
+          </div>
+
+          <div class="field">
+            <span class="field-label">发布</span>
+            <div class="segmented">
+              <button :class="{ active: form.publishMode === 'now' }" @click="form.publishMode = 'now'">立即</button>
+              <button :class="{ active: form.publishMode === 'scheduled' }" @click="form.publishMode = 'scheduled'">预约</button>
+            </div>
+            <input
+              v-if="form.publishMode === 'scheduled'"
+              v-model="form.publishLocal" type="datetime-local"
+            >
+            <p class="muted small">时间按北京时间理解。</p>
+          </div>
+          <div class="field">
+            <span class="field-label">过期</span>
+            <div class="segmented">
+              <button :class="{ active: form.expireMode === 'never' }" @click="form.expireMode = 'never'">永不</button>
+              <button :class="{ active: form.expireMode === 'duration' }" @click="form.expireMode = 'duration'">时长</button>
+              <button :class="{ active: form.expireMode === 'at' }" @click="form.expireMode = 'at'">具体时间</button>
+            </div>
+            <label v-if="form.expireMode === 'duration'" class="inline-label">
+              发布后
+              <input v-model.number="form.durationMinutes" type="number" min="1" max="43200" class="short-input">
+              分钟过期
+            </label>
+            <input
+              v-if="form.expireMode === 'at'"
+              v-model="form.expireLocal" type="datetime-local"
+            >
+          </div>
+
+          <p v-if="formError" class="error">{{ formError }}</p>
+          <div class="row">
+            <button class="primary" :disabled="formBusy" @click="submitMessage">
+              {{ formBusy ? '提交中…' : formMode === 'create' ? '发布' : formMode === 'edit' ? '保存' : '重新发布' }}
+            </button>
+            <button @click="formVisible = false">取消</button>
+          </div>
+        </section>
+
+        <p v-if="msgLoading && !msgList.length" class="muted">加载中…</p>
+        <p v-else-if="!msgList.length" class="muted">暂无消息</p>
+        <section v-for="pub in msgList" :key="pub.id" class="card msg-card">
+          <div class="row between">
+            <span class="badge" :data-status="pub.status">{{ STATUS_LABELS[pub.status] }}</span>
+            <span class="muted small">{{ formatBeijing(pub.publish_at) }} 发布</span>
+          </div>
+          <div
+            class="msg-content"
+            :style="{ color: pub.color === '#ffffff' ? 'inherit' : pub.color, textAlign: pub.align, fontWeight: pub.bold ? 700 : 400 }"
+          >
+            <div v-if="pub.title" class="msg-title">{{ pub.title }}</div>
+            <div class="msg-body">{{ pub.body }}</div>
+          </div>
+          <p class="muted small">
+            <template v-if="pub.expires_at">过期：{{ formatBeijing(pub.expires_at) }} · </template>
+            <template v-if="pub.read_at">已读：{{ formatBeijing(pub.read_at) }} · </template>
+            字号 {{ pub.font_size.toUpperCase() }}
+          </p>
+          <div class="row">
+            <button v-if="pub.status === 'active' || pub.status === 'scheduled'" @click="openEdit(pub)">编辑</button>
+            <button @click="openRepublish(pub)">重新发布</button>
+            <button v-if="pub.status !== 'cancelled'" class="danger-ghost" @click="cancelMessage(pub)">取消</button>
+          </div>
+        </section>
+        <button v-if="msgCursor" class="ghost block" :disabled="msgLoading" @click="loadMessages(false)">
+          {{ msgLoading ? '加载中…' : '加载更多' }}
+        </button>
+      </main>
+
+      <!-- 设备 -->
+      <main v-else-if="route === 'devices'" class="page">
+        <h2>设备</h2>
+        <section class="card form-card">
+          <h3>配对新设备</h3>
+          <p class="muted">在 iPad 时钟页点「未配对」生成配对码（10 分钟有效），填到这里认领。</p>
+          <label>配对码
+            <input v-model="claimForm.code" autocomplete="off" placeholder="8 位配对码" class="code-input">
+          </label>
+          <label>设备名
+            <input v-model="claimForm.name" placeholder="如：客厅 iPad">
+          </label>
+          <p v-if="claimError" class="error">{{ claimError }}</p>
+          <button class="primary" :disabled="claimBusy" @click="submitClaim">
+            {{ claimBusy ? '认领中…' : '认领设备' }}
+          </button>
+        </section>
+
+        <p v-if="devicesLoading && !devices.length" class="muted">加载中…</p>
+        <p v-else-if="!devices.length" class="muted">暂无已配对设备</p>
+        <section v-for="device in devices" :key="device.id" class="card">
+          <div class="row between">
+            <strong>{{ device.name }}</strong>
+            <span class="badge" :data-status="device.status === 'disabled' ? 'cancelled' : device.online ? 'active' : 'expired'">
+              {{ device.status === 'disabled' ? '已禁用' : device.online ? '在线' : '离线' }}
+            </span>
+          </div>
+          <p class="muted small">
+            最后连接：{{ formatAgo(device.last_seen_at) }}
+            <template v-if="device.last_seen_at">（{{ formatBeijing(device.last_seen_at) }}）</template>
+          </p>
+          <button :class="device.status === 'disabled' ? '' : 'danger-ghost'" @click="toggleDevice(device)">
+            {{ device.status === 'disabled' ? '启用' : '禁用' }}
+          </button>
+        </section>
+        <button class="ghost block" :disabled="devicesLoading" @click="loadDevices">刷新</button>
+      </main>
+
+      <!-- 设置 -->
+      <main v-else-if="route === 'settings'" class="page">
+        <h2>设置</h2>
+        <section class="card form-card">
+          <h3>天气城市</h3>
+          <label>城市名
+            <input v-model="cityName" placeholder="如：广州">
+          </label>
+          <p class="muted small">城市搜索与经纬度在 M5 天气接入时补齐，现在先存城市名。</p>
+          <button class="primary" :disabled="cityBusy" @click="submitCity">
+            {{ cityBusy ? '保存中…' : '保存城市' }}
+          </button>
+        </section>
+        <section class="card form-card">
+          <h3>修改密码</h3>
+          <label>当前密码
+            <input v-model="passwordForm.current" type="password" autocomplete="current-password">
+          </label>
+          <label>新密码（至少 8 位）
+            <input v-model="passwordForm.next" type="password" autocomplete="new-password">
+          </label>
+          <label>再次输入新密码
+            <input v-model="passwordForm.confirm" type="password" autocomplete="new-password">
+          </label>
+          <p v-if="passwordError" class="error">{{ passwordError }}</p>
+          <button class="primary" :disabled="passwordBusy" @click="submitPassword">
+            {{ passwordBusy ? '修改中…' : '修改密码' }}
+          </button>
+        </section>
+        <button class="danger-ghost block" @click="logout">退出登录</button>
+      </main>
+
+      <nav class="bottom-nav">
+        <button :class="{ active: route === 'home' }" @click="navigate('home')">首页</button>
+        <button :class="{ active: route === 'messages' }" @click="navigate('messages')">消息</button>
+        <button :class="{ active: route === 'devices' }" @click="navigate('devices')">设备</button>
+        <button :class="{ active: route === 'settings' }" @click="navigate('settings')">设置</button>
+      </nav>
+    </template>
+  </div>
+</template>

@@ -606,3 +606,70 @@ describe('messages (m2)', () => {
     assert.ok(b.data.publication.id);
   });
 });
+
+describe('admin ui support (m4)', () => {
+  test('bootstrap-status flips after bootstrap', async () => {
+    const before = await call('GET', '/api/admin/bootstrap-status');
+    assert.equal(before.status, 200);
+    assert.deepEqual(before.data, { initialized: false });
+    await bootstrapAndLogin();
+    const after = await call('GET', '/api/admin/bootstrap-status');
+    assert.deepEqual(after.data, { initialized: true });
+  });
+
+  test('settings city_name read/write with validation and auth', async () => {
+    assert.equal((await call('GET', '/api/admin/settings')).status, 401);
+    const cookie = await bootstrapAndLogin();
+    const csrf = { 'X-Requested-With': 'fetch' };
+
+    const initial = await call('GET', '/api/admin/settings', { cookie });
+    assert.equal(initial.data.city_name, '广州');
+
+    // 无 CSRF 头拒绝
+    assert.equal((await call('PUT', '/api/admin/settings', {
+      cookie, body: { city_name: '深圳' },
+    })).status, 403);
+    // 空/超长拒绝
+    assert.equal((await call('PUT', '/api/admin/settings', {
+      cookie, headers: csrf, body: { city_name: '  ' },
+    })).status, 400);
+    assert.equal((await call('PUT', '/api/admin/settings', {
+      cookie, headers: csrf, body: { city_name: '城'.repeat(51) },
+    })).status, 400);
+
+    const put = await call('PUT', '/api/admin/settings', {
+      cookie, headers: csrf, body: { city_name: ' 深圳 ' },
+    });
+    assert.equal(put.status, 200);
+    assert.equal(put.data.city_name, '深圳');
+    const reread = await call('GET', '/api/admin/settings', { cookie });
+    assert.equal(reread.data.city_name, '深圳');
+
+    // 再次写入走更新分支
+    const put2 = await call('PUT', '/api/admin/settings', {
+      cookie, headers: csrf, body: { city_name: '广州' },
+    });
+    assert.equal(put2.data.city_name, '广州');
+  });
+
+  test('non-api GET falls back to ASSETS, 404 JSON without it', async () => {
+    const noAssets = await call('GET', '/');
+    assert.equal(noAssets.status, 404);
+    assert.equal(noAssets.data.error.code, 'not_found');
+
+    env.ASSETS = {
+      fetch: async (request) => new Response(`asset:${new URL(request.url).pathname}`, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      }),
+    };
+    const response = await handleRequest(new Request(`${BASE}/messages`), env);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), 'asset:/messages');
+
+    // API 路径不进 assets
+    const api404 = await call('GET', '/api/nope');
+    assert.equal(api404.status, 404);
+    assert.equal(api404.data.error.code, 'not_found');
+  });
+});

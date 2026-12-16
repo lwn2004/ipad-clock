@@ -288,6 +288,56 @@ async function changePassword(request, env, now) {
   return json({ ok: true }, 200, headers);
 }
 
+
+// 是否已创建管理员：只暴露布尔，供后台首次设置页判断，不泄露其他信息。
+async function bootstrapStatus(request, env, now) {
+  const existing = await env.DB.prepare('SELECT id FROM admin_users LIMIT 1').first();
+  return json({ initialized: Boolean(existing) });
+}
+
+const DEFAULT_CITY_NAME = '广州';
+
+async function readCityName(env) {
+  const row = await env.DB.prepare(
+    'SELECT value_json FROM settings WHERE key = ?',
+  ).bind('city_name').first();
+  if (row) {
+    try {
+      const parsed = JSON.parse(row.value_json);
+      if (typeof parsed === 'string' && parsed) return parsed;
+    } catch {
+      // 设置损坏时回落默认值。
+    }
+  }
+  return DEFAULT_CITY_NAME;
+}
+
+async function getSettings(request, env, now) {
+  const { headers } = await requireAdmin(request, env, now);
+  return json({ city_name: await readCityName(env) }, 200, headers);
+}
+
+// 一期只开放 city_name；城市搜索与经纬度 M5 天气接入时再扩。
+async function putSettings(request, env, now) {
+  requireCsrfHeader(request);
+  const { headers } = await requireAdmin(request, env, now);
+  const body = await parseJsonBody(request);
+  const cityName = typeof body.city_name === 'string' ? body.city_name.trim() : '';
+  if (!cityName || [...cityName].length > 50) {
+    fail(400, 'invalid_field', '城市名不能为空且不能超过 50 字');
+  }
+  const valueJson = JSON.stringify(cityName);
+  const updated = await env.DB.prepare(
+    'UPDATE settings SET value_json = ?, updated_at = ? WHERE key = ?',
+  ).bind(valueJson, now, 'city_name').run();
+  if (!updated.meta || updated.meta.changes !== 1) {
+    await env.DB.prepare(
+      'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
+    ).bind('city_name', valueJson, now).run();
+  }
+  return json({ city_name: cityName }, 200, headers);
+}
+
 // ---------- 设备配对 ----------
 
 async function createPairing(request, env, now) {
@@ -856,18 +906,7 @@ async function markMessageRead(request, env, now, params) {
 async function deviceState(request, env, now, params, url) {
   const device = await requireDevice(request, env, now);
 
-  let cityName = '广州';
-  const citySetting = await env.DB.prepare(
-    'SELECT value_json FROM settings WHERE key = ?',
-  ).bind('city_name').first();
-  if (citySetting) {
-    try {
-      const parsed = JSON.parse(citySetting.value_json);
-      if (typeof parsed === 'string' && parsed) cityName = parsed;
-    } catch {
-      // 设置损坏时回落默认值，不让轮询失败。
-    }
-  }
+  const cityName = await readCityName(env);
 
   const rows = await env.DB.prepare(
     `${PUBLICATION_SELECT} ORDER BY p.publish_at DESC, p.created_at DESC, p.id DESC`,
@@ -916,11 +955,14 @@ async function health(request, env, now) {
 
 const routes = [
   ['GET', /^\/api\/health$/, health],
+  ['GET', /^\/api\/admin\/bootstrap-status$/, bootstrapStatus],
   ['POST', /^\/api\/admin\/bootstrap$/, bootstrap],
   ['POST', /^\/api\/admin\/login$/, login],
   ['POST', /^\/api\/admin\/logout$/, logout],
   ['GET', /^\/api\/admin\/me$/, me],
   ['POST', /^\/api\/admin\/change-password$/, changePassword],
+  ['GET', /^\/api\/admin\/settings$/, getSettings],
+  ['PUT', /^\/api\/admin\/settings$/, putSettings],
   ['POST', /^\/api\/admin\/devices\/claim$/, claimPairing],
   ['GET', /^\/api\/admin\/devices$/, listDevices],
   ['POST', /^\/api\/admin\/devices\/(?<id>[^/]+)\/disable$/,
@@ -964,6 +1006,18 @@ export async function handleRequest(request, env) {
         fail(403, 'forbidden_origin', 'Origin 不允许');
       }
       return new Response(null, { status: 204, headers: cors });
+    }
+
+    // 非 API 的 GET/HEAD 交给静态资源（后台 SPA）。wrangler 配置里
+    // run_worker_first 只让 /api/* 先进 Worker，静态文件通常由 assets
+    // 直接服务；这里是兜底（本地测试或配置变化时）。ASSETS 不存在
+    // （如纯 API 部署/单元测试）时回 404 JSON，不报错。
+    if (!url.pathname.startsWith('/api/')
+      && (request.method === 'GET' || request.method === 'HEAD')) {
+      if (env.ASSETS && typeof env.ASSETS.fetch === 'function') {
+        return env.ASSETS.fetch(request);
+      }
+      fail(404, 'not_found', '页面不存在');
     }
 
     let pathMatched = false;
