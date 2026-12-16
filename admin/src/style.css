@@ -254,6 +254,16 @@ button.block {
   box-shadow: 0 0 0 2px #2f62e8;
 }
 
+.preview-frame {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border: 1px solid #232b3a;
+  border-radius: 16px;
+  background: #000;
+  margin: 18px 0;
+  display: block;
+}
+
 .preview {
   background: #000;
   border: 1px solid #232b3a;

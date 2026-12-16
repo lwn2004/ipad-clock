@@ -1739,7 +1739,7 @@ describe('pause, backup, logs (phase 3)', () => {
     assert.match(exportLogs[exportLogs.length - 1].detail, /警告：超过恢复上限/);
   });
 
-  test('preset date rules cannot be changed via patch or mismatched restore', async () => {
+  test('preset date rules: patch change rejected, legacy mismatch repaired, restore corrected', async () => {
     const now = bj(2026, 12, 16);
     const cookie = await loginAt(now);
     const enabled = await call(
@@ -1760,7 +1760,21 @@ describe('pause, backup, logs (phase 3)', () => {
     assert.equal(okPatch.status, 200);
     assert.equal(okPatch.data.advance_days, 5);
 
-    // 错配备份：清明预置配公历 1/1、春节预置配公历，均拒绝且数据不变
+    // 旧错配行（PR #11 前改过规则）：改标题放行并顺带纠正回预置定义
+    const legacyRow = env.DB.table('reminders')
+      .find((row) => row.preset_key === 'spring_festival');
+    legacyRow.month = 2;
+    legacyRow.day = 15;
+    const repaired = await call('PATCH', `/api/admin/reminders/${enabled.data.id}`, {
+      cookie, headers: csrf, now, body: { title: '春节（修复）' },
+    });
+    assert.equal(repaired.status, 200, JSON.stringify(repaired.data));
+    assert.equal(repaired.data.title, '春节（修复）');
+    assert.equal(repaired.data.month, 1);
+    assert.equal(repaired.data.day, 1);
+
+    // 错配备份：清明预置配公历 1/1、春节预置配公历，均纠正为
+    // 预置定义并警告（不再整体拒绝，旧备份能恢复）
     const exported = await call('GET', '/api/admin/backup', { cookie, now });
     const good = exported.data;
     const mismatchedQingming = {
@@ -1779,16 +1793,44 @@ describe('pause, backup, logs (phase 3)', () => {
         ? { ...row, calendar_type: 'solar_yearly' }
         : row)),
     };
-    for (const body of [mismatchedQingming, mismatchedSpring]) {
-      const res = await call('POST', '/api/admin/restore', {
-        cookie, headers: csrf, now, body,
-      });
-      assert.equal(res.status, 400, JSON.stringify(res.data));
-      assert.equal(res.data.error.code, 'invalid_backup');
-    }
-    const reminders = await call('GET', '/api/admin/reminders', { cookie, now });
+    const restoredQingming = await call('POST', '/api/admin/restore', {
+      cookie, headers: csrf, now, body: mismatchedQingming,
+    });
+    assert.equal(restoredQingming.status, 200, JSON.stringify(restoredQingming.data));
+    assert.equal(restoredQingming.data.warnings.length, 1);
+    assert.match(restoredQingming.data.warnings[0], /纠正为预置定义/);
+    let reminders = await call('GET', '/api/admin/reminders', { cookie, now });
+    const qingmingRow = reminders.data.reminders
+      .find((row) => row.preset_key === 'qingming');
+    assert.equal(qingmingRow.calendar_type, 'qingming');
+    assert.equal(qingmingRow.month, null);
+    assert.equal(qingmingRow.day, null);
+
+    const restoredSpring = await call('POST', '/api/admin/restore', {
+      cookie, headers: csrf, now, body: mismatchedSpring,
+    });
+    assert.equal(restoredSpring.status, 200, JSON.stringify(restoredSpring.data));
+    assert.equal(restoredSpring.data.warnings.length, 1);
+    reminders = await call('GET', '/api/admin/reminders', { cookie, now });
     assert.equal(reminders.data.reminders.length, 1);
     assert.equal(reminders.data.reminders[0].calendar_type, 'lunar_yearly');
+    assert.equal(reminders.data.reminders[0].month, 1);
+    assert.equal(reminders.data.reminders[0].day, 1);
+    const restoreLogs = env.DB.table('audit_logs').filter((row) => row.type === 'restore');
+    assert.match(restoreLogs[restoreLogs.length - 1].detail, /警告：.*纠正为预置定义/);
+  });
+
+  test('restore body size limit counted in UTF-8 bytes, not chars', async () => {
+    const now = bj(2026, 12, 16);
+    const cookie = await loginAt(now);
+    const exported = await call('GET', '/api/admin/backup', { cookie, now });
+    // 180 万个汉字：字符数 <5M，但 UTF-8 字节数 >5MB，应 413
+    const padded = { ...exported.data, pad: '汉'.repeat(1800000) };
+    const res = await call('POST', '/api/admin/restore', {
+      cookie, headers: csrf, now, body: padded,
+    });
+    assert.equal(res.status, 413, JSON.stringify(res.data));
+    assert.equal(res.data.error.code, 'body_too_large');
   });
 
   test('weather fetch discarded when city changes mid-fetch', async () => {
@@ -1833,6 +1875,25 @@ describe('pause, backup, logs (phase 3)', () => {
       return { ok: false, status: 503, json: async () => ({}) };
     };
     await assert.rejects(() => refreshWeather(env, now, failingFetch));
+    assert.equal(env.DB.table('weather_cache').length, 0);
+
+    // TOCTOU：写前复查通过、写入瞬间城市被改，写后复查应回滚删除
+    setCity('深圳', 22.5455, 114.0683);
+    const originalPrepare = env.DB.prepare.bind(env.DB);
+    env.DB.prepare = (sql) => {
+      if (String(sql).includes('UPDATE weather_cache')) {
+        setCity('北京', 39.9, 116.4);
+      }
+      return originalPrepare(sql);
+    };
+    const okFetch = async (url) => (String(url).includes('air-quality')
+      ? { ok: true, status: 200, json: async () => ({ current: { us_aqi: 50 } }) }
+      : { ok: true, status: 200, json: async () => forecastPayload });
+    try {
+      assert.equal(await refreshWeather(env, now, okFetch), null);
+    } finally {
+      env.DB.prepare = originalPrepare;
+    }
     assert.equal(env.DB.table('weather_cache').length, 0);
   });
 
