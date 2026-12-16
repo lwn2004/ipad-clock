@@ -70,7 +70,8 @@ let lastVersionCheckAt = 0
 
 const messageMode = computed(() => {
   if (previewMode) return !!previewMessage.value
-  return messages.value.length > 0 || reminders.value.length > 0
+  // 提醒永远不进消息模式，只占正常布局的日期行（ReminderLine）
+  return messages.value.length > 0
 })
 
 function showNotice(text) {

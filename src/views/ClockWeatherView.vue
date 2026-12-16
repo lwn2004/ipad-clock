@@ -3,6 +3,7 @@ import { storeToRefs } from 'pinia'
 import { computed, ref } from 'vue'
 import ClockSettingsModal from '../components/ClockSettingsModal.vue'
 import Digit from '../components/Digit.vue'
+import ReminderLine from '../components/ReminderLine.vue'
 import Weather from '../components/Weather.vue'
 import { useDeviceSync } from '../hooks/useDeviceSync'
 import { useTime } from '../hooks/useTime'
@@ -13,7 +14,7 @@ const { clockConfig } = storeToRefs(configStore)
 
 const showClockSettings = ref(false)
 const sync = useDeviceSync()
-const { paired, serverOffsetMs } = sync
+const { paired, reminders, serverOffsetMs } = sync
 // 已配对：锁定本地设置，固定 24 小时、无秒、非纯时钟模式
 const effectiveShowSeconds = computed(() => !paired.value && clockConfig.value.showSeconds)
 const effectiveIs24Hour = computed(() => paired.value || clockConfig.value.is24Hour)
@@ -48,8 +49,10 @@ const Math = window.Math
     class="glass-panel h-screen flex flex-col items-center justify-center text-white w-full overflow-y-auto overflow-x-hidden"
     :class="{ 'clock-only-mode': effectiveClockOnly }"
   >
+    <!-- 有提醒时提醒占日期行（日期完全不显示），时间+天气原样 -->
+    <ReminderLine v-if="!effectiveClockOnly && reminders.length" variant="normal" />
     <!-- 日期与农历 -->
-    <div v-if="!effectiveClockOnly" class="flex flex-col sm:flex-row items-center md:items-start w-full justify-center">
+    <div v-else-if="!effectiveClockOnly" class="flex flex-col sm:flex-row items-center md:items-start w-full justify-center">
       <div class="flex items-center">
         <div class="date-day-big">
           {{ now.getDate() }}

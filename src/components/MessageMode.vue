@@ -6,7 +6,7 @@ import { useTime } from '../hooks/useTime'
 import { mapWmoCode } from '../utils/weather'
 
 const sync = useDeviceSync()
-const { messages, reminders, weather, settings, previewMode, previewMessage, serverOffsetMs, paired } = sync
+const { messages, weather, settings, previewMode, previewMessage, serverOffsetMs, paired } = sync
 
 const { h1, h2, m1, m2, lunar, now } = useTime({
   is24Hour: true,
@@ -17,7 +17,7 @@ const { h1, h2, m1, m2, lunar, now } = useTime({
 const weekdayNames = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六']
 const weekdayLabel = computed(() => weekdayNames[now.value.getDay()])
 
-// 统一轮播条目：消息在前（服务端已按发布时间倒序），提醒在后（按倒计时升序）
+// 轮播条目只含消息（服务端已按发布时间倒序）；提醒不进消息模式，只占日期行
 const items = computed(() => {
   if (previewMode) {
     if (!previewMessage.value) return []
@@ -33,7 +33,7 @@ const items = computed(() => {
       bold: m.bold,
     }]
   }
-  const list = messages.value.map(m => ({
+  return messages.value.map(m => ({
     key: `m:${m.publication_id}`,
     type: 'message',
     publication_id: m.publication_id,
@@ -44,24 +44,6 @@ const items = computed(() => {
     align: m.align,
     bold: m.bold,
   }))
-  reminders.value.forEach((r) => {
-    const countdown = r.days_until === 0 ? '就是今天' : `还有 ${r.days_until} 天`
-    const lines = [countdown]
-    if (r.age_text) lines.push(r.age_text)
-    list.push({
-      key: `r:${r.id}:${r.occurrence_date}`,
-      type: 'reminder',
-      id: r.id,
-      occurrence_date: r.occurrence_date,
-      title: r.title,
-      body: lines.join(' · '),
-      font_size: 'l',
-      color: '#ffd60a',
-      align: 'center',
-      bold: true,
-    })
-  })
-  return list
 })
 
 const index = ref(0)

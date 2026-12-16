@@ -3,6 +3,7 @@ import { storeToRefs } from 'pinia'
 import { computed, ref } from 'vue'
 import ClockSettingsModal from '../components/ClockSettingsModal.vue'
 import DigitCompact from '../components/DigitCompact.vue'
+import ReminderLine from '../components/ReminderLine.vue'
 import WeatherCompact from '../components/WeatherCompact.vue'
 import { useDeviceSync } from '../hooks/useDeviceSync'
 import { useTime } from '../hooks/useTime'
@@ -13,7 +14,7 @@ const { clockConfig } = storeToRefs(configStore)
 
 const showClockSettings = ref(false)
 const sync = useDeviceSync()
-const { paired, serverOffsetMs } = sync
+const { paired, reminders, serverOffsetMs } = sync
 const effectiveShowSeconds = computed(() => !paired.value && clockConfig.value.showSeconds)
 const effectiveIs24Hour = computed(() => paired.value || clockConfig.value.is24Hour)
 
@@ -100,7 +101,9 @@ const Math = window.Math
 
       <!-- 右侧：日期 / 农历 / 天气 -->
       <div class="info-column">
-        <div class="date-block">
+        <!-- 有提醒时提醒占日期块（日期完全不显示），时钟+天气原样 -->
+        <ReminderLine v-if="reminders.length" variant="compact" />
+        <div v-else class="date-block">
           <div class="date-day">
             {{ now.getDate() }}
           </div>
