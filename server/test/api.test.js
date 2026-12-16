@@ -15,7 +15,7 @@ function makeEnv() {
   return { DB: new FakeD1(), SETUP_TOKEN, ALLOWED_ORIGIN: 'https://lwn2004.github.io' };
 }
 
-async function call(method, path, { body, headers = {}, cookie } = {}) {
+async function call(method, path, { body, headers = {}, cookie, now } = {}) {
   const finalHeaders = { ...headers };
   if (body !== undefined) finalHeaders['Content-Type'] = 'application/json';
   if (cookie) finalHeaders.Cookie = cookie;
@@ -23,7 +23,7 @@ async function call(method, path, { body, headers = {}, cookie } = {}) {
     method,
     headers: finalHeaders,
     body: body === undefined ? undefined : JSON.stringify(body),
-  }), env);
+  }), env, now ?? null);
   const text = await response.text();
   return {
     status: response.status,
@@ -950,5 +950,336 @@ describe('weather (m5)', () => {
     const row = env.DB.table('weather_cache')[0];
     assert.equal(row.status, 'error');
     assert.match(row.payload_json, /28\.4/);
+  });
+});
+
+describe('reminders (phase 2)', () => {
+  const csrf = { 'X-Requested-With': 'fetch' };
+  // 北京时间某日中午的 epoch ms（UTC+8，UTC 04:00 = 北京 12:00）
+  const bj = (y, m, d) => Date.UTC(y, m - 1, d, 4, 0, 0);
+
+  async function loginAt(now) {
+    const boot = await call('POST', '/api/admin/bootstrap', {
+      body: { password: PASSWORD },
+      headers: { 'X-Setup-Token': SETUP_TOKEN },
+      now,
+    });
+    assert.equal(boot.status, 201);
+    const login = await call('POST', '/api/admin/login', {
+      body: { username: 'admin', password: PASSWORD }, now,
+    });
+    assert.equal(login.status, 200);
+    return sessionCookieFrom(login);
+  }
+
+  async function pairDeviceAt(cookie, now) {
+    const pairing = await call('POST', '/api/device/pairings', { body: {}, now });
+    assert.equal(pairing.status, 201);
+    await call('POST', '/api/admin/devices/claim', {
+      cookie, headers: csrf, now,
+      body: { code: pairing.data.code, device_name: '客厅 iPad' },
+    });
+    const status = await call(
+      'GET', `/api/device/pairings/${pairing.data.pairing_id}`,
+      { headers: { 'X-Provisional-Secret': pairing.data.provisional_secret }, now },
+    );
+    assert.equal(status.data.status, 'claimed');
+    return status.data.device_token;
+  }
+
+  test('lunar conversion matches known dates and qingming formula', async () => {
+    const { lunarToSolar, solarToLunar, qingmingDay } = await import('../src/lunar.js');
+    const fmt = (s) => `${s.y}-${String(s.m).padStart(2, '0')}-${String(s.d).padStart(2, '0')}`;
+    assert.equal(fmt(lunarToSolar(2026, 1, 1)), '2026-02-17'); // 2026 春节
+    assert.equal(fmt(lunarToSolar(2025, 1, 1)), '2025-01-29'); // 2025 春节
+    assert.equal(fmt(lunarToSolar(2024, 1, 1)), '2024-02-10'); // 2024 春节
+    assert.equal(fmt(lunarToSolar(2026, 8, 15)), '2026-09-25'); // 2026 中秋
+    assert.equal(fmt(lunarToSolar(2025, 8, 15)), '2025-10-06'); // 2025 中秋
+    assert.equal(fmt(lunarToSolar(2023, 2, 1, true)), '2023-03-22'); // 2023 闰二月初一
+    assert.equal(fmt(lunarToSolar(2025, 6, 1, true)), '2025-07-25'); // 2025 闰六月初一
+    assert.deepEqual(solarToLunar({ y: 2026, m: 2, d: 17 }),
+      { year: 2026, month: 1, day: 1, isLeap: false });
+    assert.deepEqual(solarToLunar({ y: 2025, m: 7, d: 25 }),
+      { year: 2025, month: 6, day: 1, isLeap: true });
+    assert.equal(qingmingDay(2025), 4);
+    assert.equal(qingmingDay(2026), 5);
+  });
+
+  test('occurrence rules: feb29, lunar month-end, leap month fallback, nth weekday, once past', async () => {
+    const now = bj(2026, 1, 1);
+    const cookie = await loginAt(now);
+    const create = async (body) => {
+      const res = await call('POST', '/api/admin/reminders', {
+        cookie, headers: csrf, body, now,
+      });
+      assert.equal(res.status, 201, JSON.stringify(res.data));
+      return res.data;
+    };
+    // 腊月三十：2025 腊月小月（29 天）-> 除夕 2026-02-16
+    const laba30 = await create({
+      title: '腊月三十生日', kind: 'birthday', calendar_type: 'lunar_yearly',
+      month: 12, day: 30, start_year: 1990,
+    });
+    assert.equal(laba30.next_occurrence_date, '2026-02-16');
+    assert.equal(laba30.age_text, '满 35 岁'); // 农历 2025 年，2025-1990
+    // 闰六月初一：2026 无闰六月 -> 按正六月初一 2026-07-14
+    const leapBirthday = await create({
+      title: '闰六月生日', kind: 'birthday', calendar_type: 'lunar_yearly',
+      month: 6, day: 1, is_leap_month: true,
+    });
+    assert.equal(leapBirthday.next_occurrence_date, '2026-07-14');
+    // 母亲节 2026-05-10
+    const mothers = await create({
+      title: '母亲节', kind: 'festival', calendar_type: 'nth_weekday',
+      month: 5, nth: 2, weekday: 0,
+    });
+    assert.equal(mothers.next_occurrence_date, '2026-05-10');
+    // once 已过 -> 无下一次
+    const past = await create({
+      title: '已过的一次性', calendar_type: 'once', once_date: '2025-12-31',
+    });
+    assert.equal(past.next_occurrence_date, null);
+    assert.equal(past.days_until, null);
+
+    // 2/29 生日：2027 非闰年按 2/28（在 2027-02-01 看）
+    const feb29 = await create({
+      title: '闰日生日', kind: 'birthday', calendar_type: 'solar_yearly',
+      month: 2, day: 29, start_year: 2000,
+    });
+    const relogin = await call('POST', '/api/admin/login', {
+      body: { username: 'admin', password: PASSWORD }, now: bj(2027, 2, 1),
+    });
+    const list2027 = await call('GET', '/api/admin/reminders', {
+      cookie: sessionCookieFrom(relogin), now: bj(2027, 2, 1),
+    });
+    const feb29Next = list2027.data.reminders.find((r) => r.id === feb29.id);
+    assert.equal(feb29Next.next_occurrence_date, '2027-02-28');
+    assert.equal(feb29Next.age_text, '满 27 岁');
+    // 纪念日文案
+    const anniversary = await create({
+      title: '结婚纪念日', kind: 'anniversary', calendar_type: 'solar_yearly',
+      month: 6, day: 1, start_year: 2020,
+    });
+    assert.equal(anniversary.next_occurrence_date, '2026-06-01');
+    assert.equal(anniversary.age_text, '第 6 年');
+  });
+
+  test('crud validation, patch, delete', async () => {
+    const now = bj(2026, 12, 16);
+    const cookie = await loginAt(now);
+    assert.equal((await call('GET', '/api/admin/reminders')).status, 401);
+    const badBodies = [
+      { title: '', calendar_type: 'solar_yearly', month: 1, day: 1 },
+      { title: 'x'.repeat(41), calendar_type: 'solar_yearly', month: 1, day: 1 },
+      { title: 'a', calendar_type: 'solar_yearly', month: 2, day: 30 },
+      { title: 'a', calendar_type: 'solar_yearly', month: 4, day: 31 },
+      { title: 'a', calendar_type: 'lunar_yearly', month: 13, day: 1 },
+      { title: 'a', calendar_type: 'lunar_yearly', month: 1, day: 31 },
+      { title: 'a', calendar_type: 'once', once_date: '2026-02-30' },
+      { title: 'a', calendar_type: 'once', once_date: '2026/01/01' },
+      { title: 'a', calendar_type: 'nth_weekday', month: 5, nth: 6, weekday: 0 },
+      { title: 'a', calendar_type: 'nth_weekday', month: 5, nth: 2, weekday: 7 },
+      { title: 'a', calendar_type: 'solar_yearly', month: 1, day: 1, advance_days: 31 },
+      { title: 'a', calendar_type: 'solar_yearly', month: 1, day: 1, start_year: 1800 },
+      { title: 'a', calendar_type: 'qingming' },
+      { title: 'a', calendar_type: 'weekly' },
+      { title: 'a', kind: 'party', calendar_type: 'solar_yearly', month: 1, day: 1 },
+    ];
+    for (const body of badBodies) {
+      const res = await call('POST', '/api/admin/reminders', {
+        cookie, headers: csrf, body, now,
+      });
+      assert.equal(res.status, 400, JSON.stringify(body));
+    }
+    // 无 CSRF 头拒绝
+    assert.equal((await call('POST', '/api/admin/reminders', {
+      cookie, now,
+      body: { title: 'a', calendar_type: 'solar_yearly', month: 1, day: 1 },
+    })).status, 403);
+
+    const created = await call('POST', '/api/admin/reminders', {
+      cookie, headers: csrf, now,
+      body: {
+        title: '妈妈生日', kind: 'birthday', calendar_type: 'solar_yearly',
+        month: 12, day: 20, start_year: 1960, advance_days: 7,
+      },
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.data.next_occurrence_date, '2026-12-20');
+    assert.equal(created.data.days_until, 4);
+    assert.equal(created.data.age_text, '满 66 岁');
+
+    const patched = await call('PATCH', `/api/admin/reminders/${created.data.id}`, {
+      cookie, headers: csrf, now, body: { advance_days: 3 },
+    });
+    assert.equal(patched.status, 200);
+    assert.equal(patched.data.advance_days, 3);
+    assert.equal(patched.data.title, '妈妈生日');
+
+    assert.equal((await call('PATCH', '/api/admin/reminders/nope', {
+      cookie, headers: csrf, now, body: { advance_days: 1 },
+    })).status, 404);
+
+    const deleted = await call('DELETE', `/api/admin/reminders/${created.data.id}`, {
+      cookie, headers: csrf, now,
+    });
+    assert.equal(deleted.status, 200);
+    const list = await call('GET', '/api/admin/reminders', { cookie, now });
+    assert.equal(list.data.reminders.length, 0);
+  });
+
+  test('advance window, state signature, read idempotent and next year reappears', async () => {
+    const now = bj(2026, 12, 16);
+    const cookie = await loginAt(now);
+    const token = await pairDeviceAt(cookie, now);
+    const auth = { Authorization: `Bearer ${token}` };
+    const stateAt = (at, since) => call(
+      'GET', `/api/device/state${since ? `?since=${since}` : ''}`,
+      { headers: auth, now: at },
+    );
+
+    const created = await call('POST', '/api/admin/reminders', {
+      cookie, headers: csrf, now,
+      body: {
+        title: '妈妈生日', kind: 'birthday', calendar_type: 'solar_yearly',
+        month: 12, day: 20, start_year: 1960, advance_days: 3,
+      },
+    });
+    const id = created.data.id;
+
+    // 12-16：还有 4 天，超出 advance 3，不进 state
+    let state = await stateAt(now);
+    assert.deepEqual(state.data.reminders, []);
+    const sigBefore = state.data.signature;
+    // 同一天无变化：changed:false
+    state = await stateAt(now, sigBefore);
+    assert.equal(state.data.changed, false);
+
+    // 12-17：进入提前窗口，签名变化
+    state = await stateAt(bj(2026, 12, 17), sigBefore);
+    assert.equal(state.data.changed, true);
+    assert.equal(state.data.reminders.length, 1);
+    assert.deepEqual(state.data.reminders[0], {
+      id, title: '妈妈生日', kind: 'birthday',
+      occurrence_date: '2026-12-20', days_until: 3,
+      age_text: '满 66 岁', is_today: false,
+    });
+    const sigInWindow = state.data.signature;
+
+    // 当天 is_today，跨天签名变化
+    state = await stateAt(bj(2026, 12, 20), sigInWindow);
+    assert.equal(state.data.changed, true);
+    assert.equal(state.data.reminders[0].is_today, true);
+    assert.equal(state.data.reminders[0].days_until, 0);
+
+    // 已读后消失，重复已读幂等
+    const read = await call('POST', `/api/device/reminders/${id}/read`, {
+      headers: auth, now: bj(2026, 12, 20),
+      body: { occurrence_date: '2026-12-20' },
+    });
+    assert.equal(read.status, 200);
+    assert.equal(read.data.already_read, false);
+    const readAgain = await call('POST', `/api/device/reminders/${id}/read`, {
+      headers: auth, now: bj(2026, 12, 20),
+      body: { occurrence_date: '2026-12-20' },
+    });
+    assert.equal(readAgain.data.already_read, true);
+    assert.equal(readAgain.data.read_at, read.data.read_at);
+    state = await stateAt(bj(2026, 12, 20));
+    assert.deepEqual(state.data.reminders, []);
+
+    // 下一年同一窗口照常出现
+    state = await stateAt(bj(2027, 12, 18));
+    assert.equal(state.data.reminders.length, 1);
+    assert.equal(state.data.reminders[0].occurrence_date, '2027-12-20');
+    assert.equal(state.data.reminders[0].age_text, '满 67 岁');
+
+    // 已读校验：坏日期 400、提醒不存在 404、无令牌 401
+    assert.equal((await call('POST', `/api/device/reminders/${id}/read`, {
+      headers: auth, now, body: { occurrence_date: '20/12/2026' },
+    })).status, 400);
+    assert.equal((await call('POST', '/api/device/reminders/nope/read', {
+      headers: auth, now, body: { occurrence_date: '2026-12-20' },
+    })).status, 404);
+    assert.equal((await call('POST', `/api/device/reminders/${id}/read`, {
+      now, body: { occurrence_date: '2026-12-20' },
+    })).status, 401);
+
+    // enabled=false 不进 state（跨年后会话已过期，先重新登录）
+    const relogin = await call('POST', '/api/admin/login', {
+      body: { username: 'admin', password: PASSWORD }, now: bj(2027, 12, 18),
+    });
+    const cookie2027 = sessionCookieFrom(relogin);
+    const patchedOff = await call('PATCH', `/api/admin/reminders/${id}`, {
+      cookie: cookie2027, headers: csrf, now: bj(2027, 12, 18),
+      body: { enabled: false },
+    });
+    assert.equal(patchedOff.status, 200);
+    state = await stateAt(bj(2027, 12, 18));
+    assert.deepEqual(state.data.reminders, []);
+  });
+
+  test('presets: list, enable dedupes, disable, eve and qingming dates', async () => {
+    const now = bj(2026, 1, 1);
+    const cookie = await loginAt(now);
+    const token = await pairDeviceAt(cookie, now);
+
+    let presets = await call('GET', '/api/admin/reminders/presets', { cookie, now });
+    assert.equal(presets.status, 200);
+    assert.equal(presets.data.presets.length, 19);
+    const eve = presets.data.presets.find((p) => p.key === 'new_year_eve');
+    assert.equal(eve.enabled, false);
+    assert.equal(eve.next_occurrence_date, '2026-02-16'); // 2025 腊月廿九
+    const qingming = presets.data.presets.find((p) => p.key === 'qingming');
+    assert.equal(qingming.next_occurrence_date, '2026-04-05');
+    const spring = presets.data.presets.find((p) => p.key === 'spring_festival');
+    assert.equal(spring.next_occurrence_date, '2026-02-17');
+
+    const enabled = await call(
+      'POST', '/api/admin/reminders/presets/spring_festival/enable',
+      { cookie, headers: csrf, now, body: { advance_days: 7 } },
+    );
+    assert.equal(enabled.status, 200);
+    assert.equal(enabled.data.preset_key, 'spring_festival');
+    assert.equal(enabled.data.advance_days, 7);
+    // 重复启用不产生第二行
+    const again = await call(
+      'POST', '/api/admin/reminders/presets/spring_festival/enable',
+      { cookie, headers: csrf, now, body: {} },
+    );
+    assert.equal(again.data.id, enabled.data.id);
+    assert.equal(env.DB.table('reminders').length, 1);
+
+    // 春节提前窗口内进 state（2026-02-15，还有 2 天）
+    let state = await call('GET', '/api/device/state', {
+      headers: { Authorization: `Bearer ${token}` }, now: bj(2026, 2, 15),
+    });
+    assert.equal(state.data.reminders.length, 1);
+    assert.equal(state.data.reminders[0].title, '春节');
+    assert.equal(state.data.reminders[0].days_until, 2);
+
+    // 停用后不进 state，预置列表显示未启用；未知预置 404
+    const disabled = await call(
+      'POST', '/api/admin/reminders/presets/spring_festival/disable',
+      { cookie, headers: csrf, now },
+    );
+    assert.equal(disabled.data.enabled, false);
+    state = await call('GET', '/api/device/state', {
+      headers: { Authorization: `Bearer ${token}` }, now: bj(2026, 2, 15),
+    });
+    assert.deepEqual(state.data.reminders, []);
+    presets = await call('GET', '/api/admin/reminders/presets', { cookie, now });
+    assert.equal(
+      presets.data.presets.find((p) => p.key === 'spring_festival').enabled, false,
+    );
+    assert.equal((await call(
+      'POST', '/api/admin/reminders/presets/nope/enable',
+      { cookie, headers: csrf, now, body: {} },
+    )).status, 404);
+    // 从未启用过的预置停用幂等成功
+    assert.equal((await call(
+      'POST', '/api/admin/reminders/presets/christmas/disable',
+      { cookie, headers: csrf, now },
+    )).status, 200);
   });
 });

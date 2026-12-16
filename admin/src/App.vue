@@ -25,7 +25,7 @@ function go(name) {
 
 function syncRouteFromHash() {
   const name = location.hash.replace(/^#\//, '') || 'home'
-  route.value = ['home', 'messages', 'devices', 'settings', 'login', 'setup'].includes(name) ? name : 'home'
+  route.value = ['home', 'messages', 'reminders', 'devices', 'settings', 'login', 'setup'].includes(name) ? name : 'home'
   // 刷新/后退/前进都走 hashchange，这里统一触发数据加载，
   // 否则页面恢复了但列表是空的。未登录时 loadRouteData 内部会挡住。
   loadRouteData(route.value)
@@ -637,6 +637,180 @@ async function submitPassword() {
   }
 }
 
+// ---------- 日期提醒 ----------
+const reminderList = ref([])
+const presetList = ref([])
+const remindersLoading = ref(false)
+const reminderFormVisible = ref(false)
+const reminderEditingId = ref(null)
+const reminderFormBusy = ref(false)
+const reminderFormError = ref('')
+const presetBusyKey = ref('')
+const REMINDER_KINDS = [
+  { key: 'birthday', label: '生日' },
+  { key: 'anniversary', label: '纪念日' },
+  { key: 'festival', label: '节日' },
+  { key: 'custom', label: '自定义' },
+]
+const REMINDER_TYPES = [
+  { key: 'solar_yearly', label: '公历每年' },
+  { key: 'lunar_yearly', label: '农历每年' },
+  { key: 'once', label: '一次性' },
+  { key: 'nth_weekday', label: '第几个星期几' },
+]
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+const reminderForm = reactive({
+  title: '', kind: 'birthday', calendar_type: 'solar_yearly',
+  month: 1, day: 1, is_leap_month: false, nth: 1, weekday: 0,
+  once_date: '', start_year: '', advance_days: 0, enabled: true,
+})
+
+async function loadReminders() {
+  remindersLoading.value = true
+  try {
+    const [reminders, presets] = await Promise.all([
+      api('/api/admin/reminders'),
+      api('/api/admin/reminders/presets'),
+    ])
+    reminderList.value = reminders.reminders
+    presetList.value = presets.presets
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+  finally {
+    remindersLoading.value = false
+  }
+}
+
+function reminderRuleText(item) {
+  const monthNames = ['正', '二', '三', '四', '五', '六', '七', '八', '九', '十', '冬', '腊']
+  switch (item.calendar_type) {
+    case 'solar_yearly': return `公历 ${item.month} 月 ${item.day} 日`
+    case 'lunar_yearly':
+      return `农历${item.is_leap_month ? '闰' : ''}${monthNames[item.month - 1]}月${item.day}日`
+    case 'once': return `一次性 ${item.once_date}`
+    case 'nth_weekday': return `${item.month} 月第 ${item.nth} 个${WEEKDAYS[item.weekday]}`
+    case 'qingming': return '清明节气'
+    case 'lunar_last_day': return '腊月最后一天'
+    default: return item.calendar_type
+  }
+}
+
+function daysUntilText(item) {
+  if (item.days_until === null || item.days_until === undefined)
+    return '已结束'
+  if (item.days_until === 0)
+    return `今天（${item.next_occurrence_date}）`
+  return `还有 ${item.days_until} 天（${item.next_occurrence_date}）`
+}
+
+async function togglePreset(preset) {
+  presetBusyKey.value = preset.key
+  try {
+    await api(
+      `/api/admin/reminders/presets/${preset.key}/${preset.enabled ? 'disable' : 'enable'}`,
+      { method: 'POST', body: {} },
+    )
+    showToast(preset.enabled ? `已停用${preset.title}` : `已启用${preset.title}`)
+    await loadReminders()
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+  finally {
+    presetBusyKey.value = ''
+  }
+}
+
+function openReminderCreate() {
+  reminderEditingId.value = null
+  Object.assign(reminderForm, {
+    title: '', kind: 'birthday', calendar_type: 'solar_yearly',
+    month: 1, day: 1, is_leap_month: false, nth: 1, weekday: 0,
+    once_date: '', start_year: '', advance_days: 0, enabled: true,
+  })
+  reminderFormError.value = ''
+  reminderFormVisible.value = true
+}
+
+function openReminderEdit(item) {
+  reminderEditingId.value = item.id
+  Object.assign(reminderForm, {
+    title: item.title, kind: item.kind, calendar_type: item.calendar_type,
+    month: item.month ?? 1, day: item.day ?? 1,
+    is_leap_month: item.is_leap_month, nth: item.nth ?? 1,
+    weekday: item.weekday ?? 0, once_date: item.once_date ?? '',
+    start_year: item.start_year ?? '', advance_days: item.advance_days,
+    enabled: item.enabled,
+  })
+  reminderFormError.value = ''
+  reminderFormVisible.value = true
+}
+
+async function submitReminder() {
+  reminderFormError.value = ''
+  const body = {
+    title: reminderForm.title.trim(),
+    kind: reminderForm.kind,
+    calendar_type: reminderForm.calendar_type,
+    advance_days: Number(reminderForm.advance_days),
+    enabled: reminderForm.enabled,
+    start_year: reminderForm.start_year === '' || reminderForm.start_year === null
+      ? null
+      : Number(reminderForm.start_year),
+  }
+  if (reminderForm.calendar_type === 'solar_yearly'
+    || reminderForm.calendar_type === 'lunar_yearly') {
+    body.month = Number(reminderForm.month)
+    body.day = Number(reminderForm.day)
+    if (reminderForm.calendar_type === 'lunar_yearly')
+      body.is_leap_month = reminderForm.is_leap_month
+  }
+  else if (reminderForm.calendar_type === 'nth_weekday') {
+    body.month = Number(reminderForm.month)
+    body.nth = Number(reminderForm.nth)
+    body.weekday = Number(reminderForm.weekday)
+  }
+  else if (reminderForm.calendar_type === 'once') {
+    body.once_date = reminderForm.once_date
+  }
+  reminderFormBusy.value = true
+  try {
+    if (reminderEditingId.value) {
+      await api(`/api/admin/reminders/${reminderEditingId.value}`, {
+        method: 'PATCH', body,
+      })
+      showToast('提醒已更新')
+    }
+    else {
+      await api('/api/admin/reminders', { method: 'POST', body })
+      showToast('提醒已创建')
+    }
+    reminderFormVisible.value = false
+    await loadReminders()
+  }
+  catch (error) {
+    reminderFormError.value = error.message
+  }
+  finally {
+    reminderFormBusy.value = false
+  }
+}
+
+async function deleteReminder(item) {
+  if (!window.confirm(`确定删除提醒「${item.title}」？`))
+    return
+  try {
+    await api(`/api/admin/reminders/${item.id}`, { method: 'DELETE' })
+    showToast('提醒已删除')
+    await loadReminders()
+  }
+  catch (error) {
+    showToast(error.message)
+  }
+}
+
 // 路由数据加载统一入口：navigate、hashchange（刷新/后退）、首次进入、
 // 登录后都走这里。未初始化/未登录不加载受保护数据；同一页已有加载
 // 在进行时跳过，避免 navigate 改 hash 触发 hashchange 造成重复请求。
@@ -647,6 +821,8 @@ function loadRouteData(name) {
     loadHome()
   else if (name === 'messages' && !msgLoading.value)
     loadMessages(true)
+  else if (name === 'reminders' && !remindersLoading.value)
+    loadReminders()
   else if (name === 'devices' && !devicesLoading.value)
     loadDevices()
   else if (name === 'settings' && !settingsLoading.value)
@@ -912,6 +1088,140 @@ function navigate(name) {
         </button>
       </main>
 
+      <!-- 日期提醒 -->
+      <main v-else-if="route === 'reminders'" class="page">
+        <div class="row between">
+          <h2>提醒</h2>
+          <button class="primary" @click="openReminderCreate">新建提醒</button>
+        </div>
+
+        <section v-if="reminderFormVisible" class="card form-card">
+          <h3>{{ reminderEditingId ? '编辑提醒' : '新建提醒' }}</h3>
+          <label>标题
+            <input v-model="reminderForm.title" maxlength="40" placeholder="如：妈妈生日">
+          </label>
+          <div class="field">
+            <span class="field-label">类型</span>
+            <div class="segmented">
+              <button
+                v-for="k in REMINDER_KINDS" :key="k.key"
+                :class="{ active: reminderForm.kind === k.key }"
+                @click="reminderForm.kind = k.key"
+              >
+                {{ k.label }}
+              </button>
+            </div>
+          </div>
+          <div class="field">
+            <span class="field-label">日期规则</span>
+            <div class="segmented wrap">
+              <button
+                v-for="t in REMINDER_TYPES" :key="t.key"
+                :class="{ active: reminderForm.calendar_type === t.key }"
+                @click="reminderForm.calendar_type = t.key"
+              >
+                {{ t.label }}
+              </button>
+            </div>
+            <p v-if="!REMINDER_TYPES.some(t => t.key === reminderForm.calendar_type)" class="muted small">
+              内置节日特殊规则（{{ reminderRuleText(reminderForm) }}），改日期规则请新建自建提醒。
+            </p>
+          </div>
+          <div
+            v-if="reminderForm.calendar_type === 'solar_yearly' || reminderForm.calendar_type === 'lunar_yearly'"
+            class="row"
+          >
+            <label class="inline-label">月
+              <input v-model.number="reminderForm.month" type="number" min="1" max="12" class="short-input">
+            </label>
+            <label class="inline-label">日
+              <input
+                v-model.number="reminderForm.day" type="number" min="1"
+                :max="reminderForm.calendar_type === 'lunar_yearly' ? 30 : 31" class="short-input"
+              >
+            </label>
+            <label v-if="reminderForm.calendar_type === 'lunar_yearly'" class="inline-label">
+              <input v-model="reminderForm.is_leap_month" type="checkbox"> 闰月
+            </label>
+          </div>
+          <p v-if="reminderForm.calendar_type === 'lunar_yearly' && reminderForm.is_leap_month" class="muted small">
+            闰月生日：当年有该闰月在闰月过，否则按同名正月过。
+          </p>
+          <div v-if="reminderForm.calendar_type === 'nth_weekday'" class="row">
+            <label class="inline-label">月
+              <input v-model.number="reminderForm.month" type="number" min="1" max="12" class="short-input">
+            </label>
+            <label class="inline-label">第
+              <input v-model.number="reminderForm.nth" type="number" min="1" max="5" class="short-input">
+              个
+            </label>
+            <select v-model.number="reminderForm.weekday">
+              <option v-for="(w, i) in WEEKDAYS" :key="w" :value="i">{{ w }}</option>
+            </select>
+          </div>
+          <label v-if="reminderForm.calendar_type === 'once'">日期
+            <input v-model="reminderForm.once_date" type="date">
+          </label>
+          <label v-if="reminderForm.kind === 'birthday' || reminderForm.kind === 'anniversary'">
+            {{ reminderForm.kind === 'birthday' ? '出生年份（显示满几岁，可空）' : '起始年份（显示第几年，可空）' }}
+            <input v-model="reminderForm.start_year" type="number" min="1900" max="2100" placeholder="如：1960">
+          </label>
+          <label>提前提醒天数（0 = 当天）
+            <input v-model.number="reminderForm.advance_days" type="number" min="0" max="30">
+          </label>
+          <label class="inline-label">
+            <input v-model="reminderForm.enabled" type="checkbox"> 启用
+          </label>
+          <p v-if="reminderFormError" class="error">{{ reminderFormError }}</p>
+          <div class="row">
+            <button class="primary" :disabled="reminderFormBusy" @click="submitReminder">
+              {{ reminderFormBusy ? '提交中…' : reminderEditingId ? '保存' : '创建' }}
+            </button>
+            <button @click="reminderFormVisible = false">取消</button>
+          </div>
+        </section>
+
+        <p v-if="remindersLoading && !reminderList.length" class="muted">加载中…</p>
+        <section v-for="item in reminderList" :key="item.id" class="card">
+          <div class="row between">
+            <strong>{{ item.title }}</strong>
+            <span class="badge" :data-status="item.enabled ? 'active' : 'cancelled'">
+              {{ item.enabled ? '启用' : '停用' }}
+            </span>
+          </div>
+          <p class="muted small">
+            {{ reminderRuleText(item) }} · {{ daysUntilText(item) }}
+            <template v-if="item.age_text"> · {{ item.age_text }}</template>
+            <template v-if="item.advance_days"> · 提前 {{ item.advance_days }} 天</template>
+            <template v-if="item.preset_key"> · 内置节日</template>
+          </p>
+          <div class="row">
+            <button @click="openReminderEdit(item)">编辑</button>
+            <button class="danger-ghost" @click="deleteReminder(item)">删除</button>
+          </div>
+        </section>
+        <p v-if="!remindersLoading && !reminderList.length" class="muted">
+          暂无提醒，可新建或在下方启用内置节日。
+        </p>
+
+        <section class="card">
+          <h3>内置节日</h3>
+          <div v-for="preset in presetList" :key="preset.key" class="row between preset-row">
+            <div>
+              <div>{{ preset.title }}</div>
+              <div class="muted small">{{ reminderRuleText(preset) }} · {{ daysUntilText(preset) }}</div>
+            </div>
+            <button
+              :class="{ primary: !preset.enabled }"
+              :disabled="presetBusyKey === preset.key"
+              @click="togglePreset(preset)"
+            >
+              {{ preset.enabled ? '停用' : '启用' }}
+            </button>
+          </div>
+        </section>
+      </main>
+
       <!-- 设备 -->
       <main v-else-if="route === 'devices'" class="page">
         <h2>设备</h2>
@@ -1000,6 +1310,7 @@ function navigate(name) {
       <nav class="bottom-nav">
         <button :class="{ active: route === 'home' }" @click="navigate('home')">首页</button>
         <button :class="{ active: route === 'messages' }" @click="navigate('messages')">消息</button>
+        <button :class="{ active: route === 'reminders' }" @click="navigate('reminders')">提醒</button>
         <button :class="{ active: route === 'devices' }" @click="navigate('devices')">设备</button>
         <button :class="{ active: route === 'settings' }" @click="navigate('settings')">设置</button>
       </nav>

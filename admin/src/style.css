@@ -419,3 +419,28 @@ button.block {
 .city-results button {
   text-align: left;
 }
+
+/* 日期提醒 */
+select {
+  padding: 12px;
+  font-size: 16px;
+  color: #e8ecf3;
+  background: #0e1219;
+  border: 1px solid #2a3347;
+  border-radius: 10px;
+  outline: none;
+}
+
+.inline-label input[type='checkbox'] {
+  width: auto;
+  margin-top: 0;
+}
+
+.preset-row {
+  padding: 10px 0;
+  border-top: 1px solid #232b3a;
+}
+
+.preset-row:first-of-type {
+  border-top: none;
+}

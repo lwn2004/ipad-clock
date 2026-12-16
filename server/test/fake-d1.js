@@ -15,6 +15,9 @@ const UNIQUE_KEYS = {
   message_reads: ['publication_id'],
   settings: ['key'],
   weather_cache: ['id'],
+  reminders: ['id', 'preset_key'],
+  // 复合主键用数组表示
+  reminder_reads: [['reminder_id', 'occurrence_date']],
 };
 
 function parseValue(token, bindings, cursor) {
@@ -84,9 +87,10 @@ class FakeStatement {
         row.id = rows.length ? Math.max(...rows.map((r) => r.id)) + 1 : 1;
       }
       for (const key of UNIQUE_KEYS[table] || []) {
-        if (row[key] !== undefined && row[key] !== null
-          && rows.some((r) => r[key] === row[key])) {
-          throw new Error(`UNIQUE constraint failed: ${table}.${key}`);
+        const columns = Array.isArray(key) ? key : [key];
+        if (columns.every((c) => row[c] !== undefined && row[c] !== null)
+          && rows.some((r) => columns.every((c) => r[c] === row[c]))) {
+          throw new Error(`UNIQUE constraint failed: ${table}.${columns.join('+')}`);
         }
       }
       rows.push(row);

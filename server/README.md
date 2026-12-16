@@ -59,7 +59,7 @@ npm run deploy
 
 ```bash
 curl https://clock.linwn.net/api/health
-# {"ok":true,"server_time":...,"version":"m5"}
+# {"ok":true,"server_time":...,"version":"reminders"}
 ```
 
 **上线前必须在 iPad 2 真机打开 `https://clock.linwn.net/api/health`**
@@ -133,7 +133,15 @@ npx wrangler secret put SETUP_TOKEN
 | POST | `/api/admin/messages/:id/cancel` | 会话 + CSRF 头 | 取消发布（幂等） |
 | POST | `/api/admin/messages/:id/republish` | 会话 + CSRF 头 | 以原内容新建发布批次 |
 | POST | `/api/device/messages/:id/read` | 设备令牌 | 标记已读（幂等） |
-| GET | `/api/device/state?since=<签名>` | 设备令牌 | 轮询状态，签名未变回 `changed:false` |
+| GET | `/api/admin/reminders` | 会话 | 提醒列表（含下次日期/倒计时/年龄文案，按临近排序） |
+| POST | `/api/admin/reminders` | 会话 + CSRF 头 | 新建提醒 |
+| PATCH | `/api/admin/reminders/:id` | 会话 + CSRF 头 | 编辑提醒（部分字段，合并校验） |
+| DELETE | `/api/admin/reminders/:id` | 会话 + CSRF 头 | 删除提醒（连同已读记录） |
+| GET | `/api/admin/reminders/presets` | 会话 | 内置节日预置列表 + 启用状态 + 下次日期 |
+| POST | `/api/admin/reminders/presets/:key/enable` | 会话 + CSRF 头 | 启用预置（防重复，可带 `advance_days`） |
+| POST | `/api/admin/reminders/presets/:key/disable` | 会话 + CSRF 头 | 停用预置（保留行与已读，幂等） |
+| POST | `/api/device/reminders/:id/read` | 设备令牌 | 标记本次提醒已读（body 带 `occurrence_date`，幂等） |
+| GET | `/api/device/state?since=<签名>` | 设备令牌 | 轮询状态（消息/提醒/天气），签名未变回 `changed:false` |
 
 消息字段（创建/编辑）：
 
@@ -148,9 +156,10 @@ npx wrangler secret put SETUP_TOKEN
   优先级 cancelled > read > expired > scheduled > active（已读后过期仍显示已读；取消已读批次显示已取消）。
 - 只有预约中/显示中可编辑；重新发布生成独立未读批次，编辑任一批次不改其他批次历史内容（写时复制）。
 - 设备已读：已取消/未到发布时间返回 409，已过期允许（刚显示完点已读），重复已读幂等。
-- 状态签名对有效未读批次（id + 更新时间）、城市设置（名称+经纬度）、
-  天气 `fetched_at` 做 SHA-256；预约到点、过期、已读、编辑、取消、
-  天气更新都会自然改变签名。
+- 状态签名对有效未读批次（id + 更新时间）、有效提醒（id + occurrence_date
+  + 更新时间）、北京时间日期、城市设置（名称+经纬度）、天气 `fetched_at`
+  做 SHA-256；预约到点、过期、已读、编辑、取消、天气更新、提醒进入
+  提前窗口、跨天都会自然改变签名。
 
 天气（M5）：
 
@@ -180,6 +189,39 @@ npx wrangler secret put SETUP_TOKEN
   body 为 `[{"cron":"7 * * * *"}]`（整体覆盖该 Worker 的 cron 列表）。
 - 首次部署后天气缓存为空：等下一个整点过 7 分钟 cron 自动抓，
   或登录后台首页点天气卡片「立即刷新」马上抓一次。
+
+日期提醒（二期，迁移 `0002_reminders.sql`）：
+
+- 类型 `calendar_type`：`solar_yearly` 公历每年 / `lunar_yearly` 农历每年
+  （`is_leap_month` 闰月标记）/ `once` 一次性（`once_date` 北京时间
+  YYYY-MM-DD）/ `nth_weekday` 每年某月第 N 个星期几（`nth` 1–5、
+  `weekday` 0=周日）。`qingming`（清明节气公式）与 `lunar_last_day`
+  （除夕=腊月最后一天）只供内置预置，创建接口不接受。
+- `kind`：`birthday` / `anniversary` / `festival` / `custom`；
+  `start_year`（1900–2100，可空）决定年龄文案：生日「满 X 岁」、
+  纪念日「第 X 年」（农历生日按农历年计）。标题 ≤40 字。
+- `advance_days` 0–30（默认 0）：occurrence 在 [今天, 今天+advance_days]
+  （北京时间）内且本次未读时进 state 的 `reminders` 数组
+  （`id/title/kind/occurrence_date/days_until/age_text/is_today`，
+  按 days_until 升序）。`enabled=false` 不进 state。
+- 边界：2/29 非闰年按 2/28；农历日超过当月天数取最后一天
+  （腊月三十小月年按廿九）；闰月生日当年有该闰月在闰月过、否则按
+  同名正月；`nth=5` 当月无第 5 个该星期几时该年跳过。
+- 已读按 (reminder_id, occurrence_date) 记录，多设备共用；
+  本次已读不再显示，下一年新 occurrence 照常。
+- 内置预置 19 个（春节/元宵/端午/七夕/中秋/重阳/腊八/除夕、元旦/
+  情人节/妇女节/清明/劳动节/儿童节/教师节/国庆/圣诞、母亲节/父亲节），
+  代码常量定义；启用即创建带 `preset_key` 的行（唯一防重复），
+  停用只置 `enabled=0` 保留已读记录。
+- 农历换算 `src/lunar.js` 内置 1900–2100 编码表（由时钟页同款
+  lunar-typescript 数据生成，已知日期校验），零依赖、不打外部服务。
+
+部署注意事项（二期迁移顺序）：
+
+- 先应用迁移 `0002_reminders.sql` 再部署新 Worker 代码：
+  state 接口会查 reminders 表，表不存在时轮询会 500。
+  `npm run db:migrate:remote` 会按序应用未执行的迁移。
+- 回滚时旧代码不查新表，多出的表无害；不要先部署代码后补迁移。
 
 安全约定：
 
