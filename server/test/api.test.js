@@ -318,3 +318,291 @@ describe('m1 review fixes', () => {
     assert.ok(row.claimed_at >= before);
   });
 });
+
+describe('messages (m2)', () => {
+  const csrf = { 'X-Requested-With': 'fetch' };
+
+  async function pairDevice(cookie) {
+    const pairing = await call('POST', '/api/device/pairings', { body: {} });
+    await call('POST', '/api/admin/devices/claim', {
+      cookie, headers: csrf,
+      body: { code: pairing.data.code, device_name: '客厅 iPad' },
+    });
+    const claimed = await call('GET', `/api/device/pairings/${pairing.data.pairing_id}`, {
+      headers: { 'X-Provisional-Secret': pairing.data.provisional_secret },
+    });
+    return claimed.data.device_token;
+  }
+
+  async function createMsg(cookie, body) {
+    return call('POST', '/api/admin/messages', { cookie, headers: csrf, body });
+  }
+
+  async function stateOf(token, since) {
+    const path = since ? `/api/device/state?since=${encodeURIComponent(since)}` : '/api/device/state';
+    return call('GET', path, { headers: { Authorization: `Bearer ${token}` } });
+  }
+
+  test('create validation rejects bad input', async () => {
+    const cookie = await bootstrapAndLogin();
+    const bad = [
+      { title: 'x'.repeat(41) },
+      { body: 'x'.repeat(201) },
+      { title: '  ', body: '' },
+      {},
+      { title: 'hi', color: '#123456' },
+      { title: 'hi', font_size: 'xxl' },
+      { title: 'hi', align: 'justify' },
+      { title: 'hi', bold: 'yes' },
+      { title: 'hi', publish_at: Date.now() - 1000 },
+      { title: 'hi', publish_at: Date.now() + 60000, expires_at: Date.now() + 30000 },
+      { title: 'hi', expires_at: Date.now() - 1000 },
+      { title: 'hi', duration_minutes: 0 },
+      { title: 'hi', duration_minutes: 43201 },
+      { title: 'hi', duration_minutes: 60, expires_at: Date.now() + 3600000 },
+    ];
+    for (const body of bad) {
+      const res = await createMsg(cookie, body);
+      assert.equal(res.status, 400, JSON.stringify(body));
+    }
+    const ok = await createMsg(cookie, {
+      title: '记得吃药', body: '晚饭后\n一片', color: '#FFD60A',
+      font_size: 'l', align: 'left', bold: true, duration_minutes: 120,
+    });
+    assert.equal(ok.status, 201);
+    assert.equal(ok.data.publication.status, 'active');
+    assert.equal(ok.data.publication.color, '#ffd60a');
+    assert.equal(ok.data.publication.bold, true);
+    assert.ok(ok.data.publication.expires_at > ok.data.publication.publish_at);
+  });
+
+  test('unauthenticated and missing CSRF are rejected', async () => {
+    const cookie = await bootstrapAndLogin();
+    assert.equal((await call('POST', '/api/admin/messages', { headers: csrf, body: { title: 'x' } })).status, 401);
+    assert.equal((await call('POST', '/api/admin/messages', { cookie, body: { title: 'x' } })).status, 403);
+    assert.equal((await call('GET', '/api/admin/messages')).status, 401);
+    assert.equal((await call('POST', '/api/device/messages/abc/read', {
+      headers: { Authorization: 'Bearer nope' },
+    })).status, 401);
+  });
+
+  test('immediate message in state, signature unchanged returns changed:false', async () => {
+    const cookie = await bootstrapAndLogin();
+    const token = await pairDevice(cookie);
+    const created = await createMsg(cookie, { title: '开饭了' });
+    const id = created.data.publication.id;
+
+    const state = await stateOf(token);
+    assert.equal(state.data.changed, true);
+    assert.equal(state.data.messages.length, 1);
+    assert.equal(state.data.messages[0].publication_id, id);
+    assert.equal(state.data.messages[0].title, '开饭了');
+    assert.ok(state.data.signature);
+
+    const again = await stateOf(token, state.data.signature);
+    assert.equal(again.data.changed, false);
+    assert.equal(again.data.signature, state.data.signature);
+    assert.equal(again.data.messages, undefined);
+  });
+
+  test('scheduled not in state until due; expired leaves state', async () => {
+    const cookie = await bootstrapAndLogin();
+    const token = await pairDevice(cookie);
+    const future = Date.now() + 3600000;
+    const scheduled = await createMsg(cookie, {
+      title: '预约消息', publish_at: future, duration_minutes: 30,
+    });
+    assert.equal(scheduled.data.publication.status, 'scheduled');
+    assert.equal((await stateOf(token)).data.messages.length, 0);
+
+    // 模拟时间流逝：把发布时间拨到过去
+    const pubRow = env.DB.tables.message_publications
+      .find((r) => r.id === scheduled.data.publication.id);
+    pubRow.publish_at = Date.now() - 1000;
+    pubRow.expires_at = Date.now() + 60000;
+    const due = await stateOf(token);
+    assert.equal(due.data.messages.length, 1);
+
+    // 过期后离开 state，签名随之变化
+    pubRow.expires_at = Date.now() - 1000;
+    const after = await stateOf(token, due.data.signature);
+    assert.equal(after.data.changed, true);
+    assert.equal(after.data.messages.length, 0);
+    const detail = await call('GET', `/api/admin/messages/${pubRow.id}`, { cookie });
+    assert.equal(detail.data.publication.status, 'expired');
+  });
+
+  test('read removes from state and is idempotent', async () => {
+    const cookie = await bootstrapAndLogin();
+    const token = await pairDevice(cookie);
+    const created = await createMsg(cookie, { title: '看完点已读' });
+    const id = created.data.publication.id;
+    const auth = { Authorization: `Bearer ${token}` };
+
+    const read = await call('POST', `/api/device/messages/${id}/read`, { headers: auth });
+    assert.equal(read.status, 200);
+    assert.equal(read.data.already_read, false);
+    assert.equal((await stateOf(token)).data.messages.length, 0);
+
+    const again = await call('POST', `/api/device/messages/${id}/read`, { headers: auth });
+    assert.equal(again.status, 200);
+    assert.equal(again.data.already_read, true);
+    assert.equal(again.data.read_at, read.data.read_at);
+
+    const detail = await call('GET', `/api/admin/messages/${id}`, { cookie });
+    assert.equal(detail.data.publication.status, 'read');
+    assert.equal(detail.data.publication.read_at, read.data.read_at);
+
+    assert.equal((await call('POST', '/api/device/messages/nope/read', { headers: auth })).status, 404);
+  });
+
+  test('read rules: cancelled/scheduled 409, expired allowed', async () => {
+    const cookie = await bootstrapAndLogin();
+    const token = await pairDevice(cookie);
+    const auth = { Authorization: `Bearer ${token}` };
+
+    const cancelled = await createMsg(cookie, { title: '取消的' });
+    await call('POST', `/api/admin/messages/${cancelled.data.publication.id}/cancel`, {
+      cookie, headers: csrf,
+    });
+    assert.equal((await call('POST',
+      `/api/device/messages/${cancelled.data.publication.id}/read`, { headers: auth })).status, 409);
+    assert.equal((await stateOf(token)).data.messages.length, 0);
+
+    const scheduled = await createMsg(cookie, {
+      title: '还没到', publish_at: Date.now() + 3600000,
+    });
+    assert.equal((await call('POST',
+      `/api/device/messages/${scheduled.data.publication.id}/read`, { headers: auth })).status, 409);
+
+    const expiring = await createMsg(cookie, { title: '刚过期', duration_minutes: 5 });
+    const row = env.DB.tables.message_publications
+      .find((r) => r.id === expiring.data.publication.id);
+    row.expires_at = Date.now() - 1000;
+    const readExpired = await call('POST',
+      `/api/device/messages/${row.id}/read`, { headers: auth });
+    assert.equal(readExpired.status, 200);
+  });
+
+  test('cancel is idempotent and wins over read in derived status', async () => {
+    const cookie = await bootstrapAndLogin();
+    const token = await pairDevice(cookie);
+    const created = await createMsg(cookie, { title: '先读后取消' });
+    const id = created.data.publication.id;
+    await call('POST', `/api/device/messages/${id}/read`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const cancelled = await call('POST', `/api/admin/messages/${id}/cancel`, {
+      cookie, headers: csrf,
+    });
+    assert.equal(cancelled.data.publication.status, 'cancelled');
+    const again = await call('POST', `/api/admin/messages/${id}/cancel`, {
+      cookie, headers: csrf,
+    });
+    assert.equal(again.status, 200);
+    assert.equal(again.data.publication.cancelled_at, cancelled.data.publication.cancelled_at);
+  });
+
+  test('republish creates fresh unread batch; editing it does not rewrite history', async () => {
+    const cookie = await bootstrapAndLogin();
+    const token = await pairDevice(cookie);
+    const created = await createMsg(cookie, { title: '原消息' });
+    const oldId = created.data.publication.id;
+    await call('POST', `/api/device/messages/${oldId}/read`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal((await stateOf(token)).data.messages.length, 0);
+
+    const republished = await call('POST', `/api/admin/messages/${oldId}/republish`, {
+      cookie, headers: csrf, body: {},
+    });
+    assert.equal(republished.status, 201);
+    assert.notEqual(republished.data.publication.id, oldId);
+    assert.equal(republished.data.publication.status, 'active');
+    const state = await stateOf(token);
+    assert.equal(state.data.messages.length, 1);
+    assert.equal(state.data.messages[0].publication_id, republished.data.publication.id);
+
+    // 编辑新批次：写时复制，旧批次内容不变
+    const patched = await call('PATCH', `/api/admin/messages/${republished.data.publication.id}`, {
+      cookie, headers: csrf, body: { title: '改过的' },
+    });
+    assert.equal(patched.status, 200);
+    const oldDetail = await call('GET', `/api/admin/messages/${oldId}`, { cookie });
+    assert.equal(oldDetail.data.publication.title, '原消息');
+    assert.equal(oldDetail.data.publication.status, 'read');
+  });
+
+  test('patch active changes signature; read/expired/cancelled not editable', async () => {
+    const cookie = await bootstrapAndLogin();
+    const token = await pairDevice(cookie);
+    const created = await createMsg(cookie, { title: '编辑前' });
+    const id = created.data.publication.id;
+    const before = await stateOf(token);
+
+    const patched = await call('PATCH', `/api/admin/messages/${id}`, {
+      cookie, headers: csrf, body: { title: '编辑后', font_size: 'xl' },
+    });
+    assert.equal(patched.status, 200);
+    assert.equal(patched.data.publication.title, '编辑后');
+    const after = await stateOf(token, before.data.signature);
+    assert.equal(after.data.changed, true);
+    assert.equal(after.data.messages[0].title, '编辑后');
+    assert.equal(after.data.messages[0].font_size, 'xl');
+
+    await call('POST', `/api/device/messages/${id}/read`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal((await call('PATCH', `/api/admin/messages/${id}`, {
+      cookie, headers: csrf, body: { title: '再改' },
+    })).status, 409);
+
+    const cancelled = await createMsg(cookie, { title: '取消后' });
+    await call('POST', `/api/admin/messages/${cancelled.data.publication.id}/cancel`, {
+      cookie, headers: csrf,
+    });
+    assert.equal((await call('PATCH', `/api/admin/messages/${cancelled.data.publication.id}`, {
+      cookie, headers: csrf, body: { title: '再改' },
+    })).status, 409);
+  });
+
+  test('list filters by derived status and paginates with cursor', async () => {
+    const cookie = await bootstrapAndLogin();
+    const token = await pairDevice(cookie);
+    const a = await createMsg(cookie, { title: 'A' });
+    const b = await createMsg(cookie, { title: 'B' });
+    await createMsg(cookie, { title: 'C 预约', publish_at: Date.now() + 3600000 });
+    const d = await createMsg(cookie, { title: 'D 取消' });
+    await call('POST', `/api/admin/messages/${d.data.publication.id}/cancel`, {
+      cookie, headers: csrf,
+    });
+    await call('POST', `/api/device/messages/${a.data.publication.id}/read`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    const all = await call('GET', '/api/admin/messages', { cookie });
+    assert.equal(all.data.publications.length, 4);
+    assert.equal(all.data.next_cursor, null);
+
+    const active = await call('GET', '/api/admin/messages?status=active', { cookie });
+    assert.deepEqual(active.data.publications.map((p) => p.title), ['B']);
+    const read = await call('GET', '/api/admin/messages?status=read', { cookie });
+    assert.deepEqual(read.data.publications.map((p) => p.title), ['A']);
+    const scheduled = await call('GET', '/api/admin/messages?status=scheduled', { cookie });
+    assert.equal(scheduled.data.publications.length, 1);
+    const cancelledList = await call('GET', '/api/admin/messages?status=cancelled', { cookie });
+    assert.equal(cancelledList.data.publications.length, 1);
+    assert.equal((await call('GET', '/api/admin/messages?status=bogus', { cookie })).status, 400);
+
+    const page1 = await call('GET', '/api/admin/messages?limit=3', { cookie });
+    assert.equal(page1.data.publications.length, 3);
+    assert.ok(page1.data.next_cursor);
+    const page2 = await call('GET',
+      `/api/admin/messages?limit=3&cursor=${encodeURIComponent(page1.data.next_cursor)}`, { cookie });
+    assert.equal(page2.data.publications.length, 1);
+    assert.equal(page2.data.next_cursor, null);
+    const ids = [...page1.data.publications, ...page2.data.publications].map((p) => p.id);
+    assert.equal(new Set(ids).size, 4);
+    assert.ok(b.data.publication.id);
+  });
+});

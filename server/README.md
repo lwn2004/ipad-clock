@@ -1,11 +1,12 @@
-# ipad-clock server（M1 后端骨架）
+# ipad-clock server（一期服务端）
 
 Cloudflare Worker + D1，纯 JS ES modules、零运行时依赖。
 正式地址 `https://clock.linwn.net`，时钟页在 GitHub Pages 跨域调用设备接口。
 
-M1 范围：健康检查、管理员初始化/登录/登出/改密码、设备配对
+范围：健康检查、管理员初始化/登录/登出/改密码、设备配对
 （申请 → 管理员认领 → 设备一次性领取令牌）、设备列表/禁用/启用、
-设备状态接口占位（消息与天气、状态签名在 M2/M5 接入）。
+消息发布/预约/过期/取消/重新发布/已读、设备状态轮询与状态签名。
+天气数据 M5 接入（state 里 weather 暂为 null）。
 
 ## 本地开发
 
@@ -55,7 +56,7 @@ npm run deploy
 
 ```bash
 curl https://clock.linwn.net/api/health
-# {"ok":true,"server_time":...,"version":"m1"}
+# {"ok":true,"server_time":...,"version":"m2"}
 ```
 
 **上线前必须在 iPad 2 真机打开 `https://clock.linwn.net/api/health`**
@@ -97,7 +98,7 @@ npx wrangler secret put SETUP_TOKEN
 方法 B：在 Cloudflare 控制台 D1 里执行同样的两条 DELETE，
 其余同上。设备令牌、消息等数据不受影响。
 
-## 接口一览（M1）
+## 接口一览
 
 统一错误格式：`{"error":{"code":"...","message":"..."}}`。
 
@@ -115,7 +116,29 @@ npx wrangler secret put SETUP_TOKEN
 | POST | `/api/admin/devices/:id/enable` | 会话 + CSRF 头 | 启用设备 |
 | POST | `/api/device/pairings` | 无（IP 限流） | 申请配对码 |
 | GET | `/api/device/pairings/:id` | `X-Provisional-Secret` 头 | 查配对状态，认领后一次性下发设备令牌 |
-| GET | `/api/device/state` | `Authorization: Bearer <设备令牌>` | 轮询状态（M1 占位） |
+| POST | `/api/admin/messages` | 会话 + CSRF 头 | 创建消息并发布（立即/预约） |
+| GET | `/api/admin/messages?status=&limit=&cursor=` | 会话 | 发布批次列表，发布时间倒序分页 |
+| GET | `/api/admin/messages/:id` | 会话 | 单条详情（id 为发布批次 id） |
+| PATCH | `/api/admin/messages/:id` | 会话 + CSRF 头 | 编辑预约中/显示中的消息 |
+| POST | `/api/admin/messages/:id/cancel` | 会话 + CSRF 头 | 取消发布（幂等） |
+| POST | `/api/admin/messages/:id/republish` | 会话 + CSRF 头 | 以原内容新建发布批次 |
+| POST | `/api/device/messages/:id/read` | 设备令牌 | 标记已读（幂等） |
+| GET | `/api/device/state?since=<签名>` | 设备令牌 | 轮询状态，签名未变回 `changed:false` |
+
+消息字段（创建/编辑）：
+
+- `title` ≤40 字、`body` ≤200 字，至少一项非空；正文支持换行。
+- `font_size`：`s`/`m`/`l`/`xl`，默认 `m`；`align`：`left`/`center`/`right`，默认 `center`；`bold` 布尔。
+- `color` 只能取预设色板：`#ffffff` `#ffd60a` `#ff9f0a` `#ff453a` `#30d158` `#64d2ff` `#ff6482`，默认白色。
+- `publish_at`（epoch 毫秒）不传=立即发布；传了必须是未来时间（过去直接 400，防后台时钟偏差误发）。
+- 过期二选一：`expires_at`（须晚于发布时间）或 `duration_minutes`（1–43200）；都不传=永不过期。
+  编辑时 `expires_at: null` 清除过期。
+- 派生状态：`scheduled` 预约中 / `active` 显示中未读 / `read` 已读 / `expired` 已过期 / `cancelled` 已取消，
+  优先级 cancelled > read > expired > scheduled > active（已读后过期仍显示已读；取消已读批次显示已取消）。
+- 只有预约中/显示中可编辑；重新发布生成独立未读批次，编辑任一批次不改其他批次历史内容（写时复制）。
+- 设备已读：已取消/未到发布时间返回 409，已过期允许（刚显示完点已读），重复已读幂等。
+- 状态签名对有效未读批次（id + 更新时间）、城市设置、天气更新时间做 SHA-256；
+  预约到点、过期、已读、编辑、取消都会自然改变签名。
 
 安全约定：
 

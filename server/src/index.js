@@ -1,4 +1,4 @@
-// ipad-clock 一期 M1：Worker 入口与全部 API。
+// ipad-clock 一期 M1+M2：Worker 入口与全部 API（登录/配对/消息/状态）。
 // 纯 JS、零运行时依赖，手写小路由器。所有 SQL 均参数绑定。
 
 import {
@@ -25,6 +25,11 @@ const BOOTSTRAP_MAX_FAILURES = 10;
 const BOOTSTRAP_LOCK_WINDOW_MS = 10 * 60 * 1000;
 const MAX_BODY_BYTES = 16 * 1024;
 const DEFAULT_ALLOWED_ORIGIN = 'https://lwn2004.github.io';
+const MESSAGE_COLORS = ['#ffffff', '#ffd60a', '#ff9f0a', '#ff453a', '#30d158', '#64d2ff', '#ff6482'];
+const MESSAGE_FONT_SIZES = ['s', 'm', 'l', 'xl'];
+const MESSAGE_ALIGNS = ['left', 'center', 'right'];
+const MESSAGE_STATUSES = ['scheduled', 'active', 'read', 'expired', 'cancelled'];
+const MAX_DURATION_MINUTES = 30 * 24 * 60;
 
 class HttpError extends Error {
   constructor(status, code, message) {
@@ -482,9 +487,327 @@ async function setDeviceStatus(request, env, now, params, status) {
   return json({ device: publicDevice(device, now) }, 200, headers);
 }
 
-// ---------- 设备状态 ----------
+// ---------- 消息 ----------
 
-async function deviceState(request, env, now) {
+// 发布批次与消息主体、已读记录的联表查询。家庭规模数据量小，
+// 列表过滤/分页/有效性判断在应用层做，SQL 只负责取齐字段。
+const PUBLICATION_SELECT = `SELECT
+  p.id AS id, p.message_id AS message_id, p.status AS pub_status,
+  p.publish_at AS publish_at, p.expires_at AS expires_at,
+  p.created_at AS created_at, p.updated_at AS pub_updated_at,
+  p.cancelled_at AS cancelled_at,
+  m.title AS title, m.body AS body, m.font_size AS font_size,
+  m.color AS color, m.align AS align, m.bold AS bold,
+  m.created_at AS message_created_at, m.updated_at AS message_updated_at,
+  r.read_at AS read_at, r.device_id AS read_device_id
+  FROM message_publications p
+  JOIN messages m ON m.id = p.message_id
+  LEFT JOIN message_reads r ON r.publication_id = p.id`;
+
+// 派生状态优先级：cancelled > read > expired > scheduled > active。
+// 已读后过期仍显示 read（读过就是读过）；但管理员取消已读批次后
+// 显示 cancelled（取消是更晚的人工动作，代表撤回）。
+function derivedStatus(row, now) {
+  if (row.pub_status === 'cancelled') return 'cancelled';
+  if (row.read_at) return 'read';
+  if (row.expires_at && row.expires_at <= now) return 'expired';
+  if (row.publish_at > now) return 'scheduled';
+  return 'active';
+}
+
+function publicPublication(row, now) {
+  return {
+    id: row.id,
+    message_id: row.message_id,
+    title: row.title,
+    body: row.body,
+    font_size: row.font_size,
+    color: row.color,
+    align: row.align,
+    bold: Boolean(row.bold),
+    status: derivedStatus(row, now),
+    publish_at: row.publish_at,
+    expires_at: row.expires_at,
+    read_at: row.read_at,
+    cancelled_at: row.cancelled_at,
+    created_at: row.created_at,
+    updated_at: row.pub_updated_at,
+  };
+}
+
+async function getPublicationRow(env, id) {
+  return env.DB.prepare(`${PUBLICATION_SELECT} WHERE p.id = ?`).bind(id).first();
+}
+
+function charCount(text) {
+  return [...text].length;
+}
+
+// 校验并归一化消息内容字段。partial=false 时用默认值补齐（创建）；
+// partial=true 时只取 body 中出现的字段（编辑，与现有值合并后整体校验）。
+function parseMessageContent(body, base = null) {
+  const pick = (field, fallback) => (field in body ? body[field] : (base ? base[field] : fallback));
+  const title = pick('title', '');
+  const text = pick('body', '');
+  const fontSize = pick('font_size', 'm');
+  const colorRaw = pick('color', '#ffffff');
+  const align = pick('align', 'center');
+  const bold = pick('bold', false);
+
+  if (typeof title !== 'string' || charCount(title) > 40) {
+    fail(400, 'invalid_field', '标题不能超过 40 字');
+  }
+  if (typeof text !== 'string' || charCount(text) > 200) {
+    fail(400, 'invalid_field', '正文不能超过 200 字');
+  }
+  if (!title.trim() && !text.trim()) {
+    fail(400, 'invalid_field', '标题和正文至少填一项');
+  }
+  if (!MESSAGE_FONT_SIZES.includes(fontSize)) {
+    fail(400, 'invalid_field', '字号不合法');
+  }
+  const color = typeof colorRaw === 'string' ? colorRaw.toLowerCase() : '';
+  if (!MESSAGE_COLORS.includes(color)) {
+    fail(400, 'invalid_field', '颜色不在预设色板内');
+  }
+  if (!MESSAGE_ALIGNS.includes(align)) {
+    fail(400, 'invalid_field', '对齐方式不合法');
+  }
+  if (typeof bold !== 'boolean') {
+    fail(400, 'invalid_field', 'bold 必须是布尔值');
+  }
+  return { title, body: text, font_size: fontSize, color, align, bold };
+}
+
+function parseEpochMs(value, field) {
+  if (!Number.isInteger(value) || value <= 0) {
+    fail(400, 'invalid_field', `字段 ${field} 必须是 epoch 毫秒整数`);
+  }
+  return value;
+}
+
+// 解析发布时间与过期。publish_at 缺省=现在（立即发布）；传了就必须是
+// 未来时间——过去时间直接拒绝，避免后台时钟偏差把预约误发成立即，
+// 立即发布请不传。过期二选一：expires_at（须晚于 publish_at）或
+// duration_minutes（正整数，上限 30 天）；都不传=永不过期。
+// allowClear=true（编辑时）允许 expires_at: null 清除过期。
+function parseSchedule(body, now, { basePublishAt = null, baseExpiresAt = undefined, allowClear = false } = {}) {
+  let publishAt;
+  if ('publish_at' in body && body.publish_at !== undefined) {
+    publishAt = parseEpochMs(body.publish_at, 'publish_at');
+    if (publishAt <= now) fail(400, 'invalid_field', 'publish_at 必须是未来时间，立即发布请不传');
+  } else if (basePublishAt !== null) {
+    publishAt = basePublishAt;
+  } else {
+    publishAt = now;
+  }
+
+  const hasExpires = 'expires_at' in body && body.expires_at !== undefined;
+  const hasDuration = 'duration_minutes' in body && body.duration_minutes !== undefined;
+  if (hasExpires && hasDuration) {
+    fail(400, 'invalid_field', 'expires_at 与 duration_minutes 只能填一个');
+  }
+  let expiresAt;
+  if (hasExpires) {
+    if (body.expires_at === null) {
+      if (!allowClear) fail(400, 'invalid_field', 'expires_at 不合法');
+      expiresAt = null;
+    } else {
+      expiresAt = parseEpochMs(body.expires_at, 'expires_at');
+    }
+  } else if (hasDuration) {
+    const duration = body.duration_minutes;
+    if (!Number.isInteger(duration) || duration <= 0 || duration > MAX_DURATION_MINUTES) {
+      fail(400, 'invalid_field', 'duration_minutes 必须是 1 到 43200 的整数');
+    }
+    expiresAt = publishAt + duration * 60 * 1000;
+  } else if (baseExpiresAt !== undefined) {
+    expiresAt = baseExpiresAt;
+  } else {
+    expiresAt = null;
+  }
+  if (expiresAt !== null && expiresAt <= publishAt) {
+    fail(400, 'invalid_field', '过期时间必须晚于发布时间');
+  }
+  // 编辑时若只改 publish_at 把它推到过期之后，上面已拦截；
+  // 若批次已 active 且过期时间已过但未改过期，派生状态会变 expired，
+  // 编辑入口已用状态校验挡住，这里不重复处理。
+  return { publishAt, expiresAt };
+}
+
+async function insertPublication(env, messageId, publishAt, expiresAt, now) {
+  const id = randomId();
+  await env.DB.prepare(
+    'INSERT INTO message_publications (id, message_id, status, publish_at, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  ).bind(id, messageId, 'published', publishAt, expiresAt, now, now).run();
+  return id;
+}
+
+async function createMessage(request, env, now) {
+  requireCsrfHeader(request);
+  const { headers } = await requireAdmin(request, env, now);
+  const body = await parseJsonBody(request);
+  const content = parseMessageContent(body);
+  const { publishAt, expiresAt } = parseSchedule(body, now);
+
+  const messageId = randomId();
+  await env.DB.prepare(
+    'INSERT INTO messages (id, title, body, font_size, color, align, bold, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).bind(
+    messageId, content.title, content.body, content.font_size, content.color,
+    content.align, content.bold ? 1 : 0, now, now,
+  ).run();
+  const publicationId = await insertPublication(env, messageId, publishAt, expiresAt, now);
+  const row = await getPublicationRow(env, publicationId);
+  return json({ publication: publicPublication(row, now) }, 201, headers);
+}
+
+function encodeCursor(row) {
+  return btoa(JSON.stringify([row.created_at, row.id]))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function decodeCursor(raw) {
+  try {
+    const normalized = raw.replace(/-/g, '+').replace(/_/g, '/');
+    const [createdAt, id] = JSON.parse(atob(normalized));
+    if (!Number.isInteger(createdAt) || typeof id !== 'string') throw new Error('bad');
+    return { createdAt, id };
+  } catch {
+    fail(400, 'invalid_cursor', 'cursor 不合法');
+  }
+}
+
+async function listMessages(request, env, now, params, url) {
+  const { headers } = await requireAdmin(request, env, now);
+  const status = url.searchParams.get('status');
+  if (status !== null && !MESSAGE_STATUSES.includes(status)) {
+    fail(400, 'invalid_field', 'status 不合法');
+  }
+  let limit = 50;
+  const rawLimit = url.searchParams.get('limit');
+  if (rawLimit !== null) {
+    limit = Number(rawLimit);
+    if (!Number.isInteger(limit) || limit <= 0) fail(400, 'invalid_field', 'limit 不合法');
+    limit = Math.min(limit, 100);
+  }
+  const cursorRaw = url.searchParams.get('cursor');
+  const cursor = cursorRaw ? decodeCursor(cursorRaw) : null;
+
+  const rows = await env.DB.prepare(
+    `${PUBLICATION_SELECT} ORDER BY p.created_at DESC, p.id DESC`,
+  ).all();
+  let items = rows.results;
+  if (status) items = items.filter((row) => derivedStatus(row, now) === status);
+  if (cursor) {
+    items = items.filter((row) => row.created_at < cursor.createdAt
+      || (row.created_at === cursor.createdAt && row.id < cursor.id));
+  }
+  const page = items.slice(0, limit);
+  return json({
+    publications: page.map((row) => publicPublication(row, now)),
+    next_cursor: items.length > limit ? encodeCursor(page[page.length - 1]) : null,
+  }, 200, headers);
+}
+
+async function getMessage(request, env, now, params) {
+  const { headers } = await requireAdmin(request, env, now);
+  const row = await getPublicationRow(env, params.id);
+  if (!row) fail(404, 'message_not_found', '消息不存在');
+  return json({ publication: publicPublication(row, now) }, 200, headers);
+}
+
+async function patchMessage(request, env, now, params) {
+  requireCsrfHeader(request);
+  const { headers } = await requireAdmin(request, env, now);
+  const row = await getPublicationRow(env, params.id);
+  if (!row) fail(404, 'message_not_found', '消息不存在');
+  const status = derivedStatus(row, now);
+  if (status !== 'scheduled' && status !== 'active') {
+    fail(409, 'not_editable', '只有预约中或显示中的消息可编辑');
+  }
+  const body = await parseJsonBody(request);
+  const content = parseMessageContent(body, {
+    title: row.title, body: row.body, font_size: row.font_size,
+    color: row.color, align: row.align, bold: Boolean(row.bold),
+  });
+  const { publishAt, expiresAt } = parseSchedule(body, now, {
+    basePublishAt: row.publish_at,
+    baseExpiresAt: row.expires_at,
+    allowClear: true,
+  });
+
+  // updated_at 单调递增，保证同毫秒编辑也让状态签名变化。
+  const updatedAt = Math.max(now, row.pub_updated_at + 1, row.message_updated_at + 1);
+  const contentChanged = content.title !== row.title || content.body !== row.body
+    || content.font_size !== row.font_size || content.color !== row.color
+    || content.align !== row.align || content.bold !== Boolean(row.bold);
+
+  let messageId = row.message_id;
+  if (contentChanged) {
+    // 同一消息可能有多个发布批次（重新发布共享主体）。编辑时若还有
+    // 其他批次引用，写时复制一份新主体，避免改掉历史批次的显示内容。
+    const siblings = await env.DB.prepare(
+      'SELECT id FROM message_publications WHERE message_id = ?',
+    ).bind(row.message_id).all();
+    if (siblings.results.length > 1) {
+      messageId = randomId();
+      await env.DB.prepare(
+        'INSERT INTO messages (id, title, body, font_size, color, align, bold, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).bind(
+        messageId, content.title, content.body, content.font_size, content.color,
+        content.align, content.bold ? 1 : 0, row.message_created_at, updatedAt,
+      ).run();
+    } else {
+      await env.DB.prepare(
+        'UPDATE messages SET title = ?, body = ?, font_size = ?, color = ?, align = ?, bold = ?, updated_at = ? WHERE id = ?',
+      ).bind(
+        content.title, content.body, content.font_size, content.color,
+        content.align, content.bold ? 1 : 0, updatedAt, messageId,
+      ).run();
+    }
+  }
+  await env.DB.prepare(
+    'UPDATE message_publications SET message_id = ?, publish_at = ?, expires_at = ?, updated_at = ? WHERE id = ?',
+  ).bind(messageId, publishAt, expiresAt, updatedAt, row.id).run();
+
+  const updated = await getPublicationRow(env, row.id);
+  return json({ publication: publicPublication(updated, now) }, 200, headers);
+}
+
+async function cancelMessage(request, env, now, params) {
+  requireCsrfHeader(request);
+  const { headers } = await requireAdmin(request, env, now);
+  const row = await getPublicationRow(env, params.id);
+  if (!row) fail(404, 'message_not_found', '消息不存在');
+  if (row.pub_status !== 'cancelled') {
+    // 已读批次也允许取消（撤回），派生状态按优先级显示 cancelled。
+    // 重复取消幂等：已取消直接返回现状，不刷新 cancelled_at。
+    const updatedAt = Math.max(now, row.pub_updated_at + 1);
+    await env.DB.prepare(
+      "UPDATE message_publications SET status = 'cancelled', cancelled_at = ?, updated_at = ? WHERE id = ?",
+    ).bind(now, updatedAt, row.id).run();
+  }
+  const updated = await getPublicationRow(env, row.id);
+  return json({ publication: publicPublication(updated, now) }, 200, headers);
+}
+
+async function republishMessage(request, env, now, params) {
+  requireCsrfHeader(request);
+  const { headers } = await requireAdmin(request, env, now);
+  const row = await getPublicationRow(env, params.id);
+  if (!row) fail(404, 'message_not_found', '消息不存在');
+  const body = await parseJsonBody(request);
+  const { publishAt, expiresAt } = parseSchedule(body, now);
+  // 新批次共享消息主体、独立未读；之后编辑任一批次走写时复制。
+  const publicationId = await insertPublication(env, row.message_id, publishAt, expiresAt, now);
+  const created = await getPublicationRow(env, publicationId);
+  return json({ publication: publicPublication(created, now) }, 201, headers);
+}
+
+// ---------- 设备鉴权与状态 ----------
+
+async function requireDevice(request, env, now) {
   const authorization = request.headers.get('Authorization') || '';
   const token = authorization.startsWith('Bearer ')
     ? authorization.slice('Bearer '.length).trim()
@@ -495,13 +818,43 @@ async function deviceState(request, env, now) {
   ).bind(await sha256Base64Url(token)).first();
   if (!device) fail(401, 'unauthorized', '设备令牌不正确');
   if (device.status === 'disabled') fail(403, 'device_disabled', '设备已被禁用');
-
   // 心跳节流：30 秒内只写一次 last_seen_at，避免 5 秒轮询天天写库；
   // 在线判定阈值 60 秒与之匹配。
   if (!device.last_seen_at || now - device.last_seen_at >= LAST_SEEN_WRITE_INTERVAL_MS) {
     await env.DB.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ?')
       .bind(now, device.id).run();
   }
+  return device;
+}
+
+async function markMessageRead(request, env, now, params) {
+  const device = await requireDevice(request, env, now);
+  const row = await getPublicationRow(env, params.id);
+  if (!row) fail(404, 'message_not_found', '消息不存在');
+  if (row.read_at) {
+    // 幂等：重复已读成功且 read_at 不变（哪怕之后被取消）。
+    return json({ ok: true, read_at: row.read_at, already_read: true });
+  }
+  if (row.pub_status === 'cancelled') fail(409, 'message_cancelled', '消息已取消');
+  if (row.publish_at > now) fail(409, 'message_not_published', '消息尚未发布');
+  // 已过期允许标记已读：设备可能刚显示完、过期瞬间点已读。
+  try {
+    await env.DB.prepare(
+      'INSERT INTO message_reads (publication_id, read_at, device_id) VALUES (?, ?, ?)',
+    ).bind(row.id, now, device.id).run();
+  } catch {
+    // 并发已读撞主键：以先写入的为准，幂等返回。
+    const existing = await getPublicationRow(env, row.id);
+    if (existing && existing.read_at) {
+      return json({ ok: true, read_at: existing.read_at, already_read: true });
+    }
+    throw new Error('mark read failed');
+  }
+  return json({ ok: true, read_at: now, already_read: false });
+}
+
+async function deviceState(request, env, now, params, url) {
+  const device = await requireDevice(request, env, now);
 
   let cityName = '广州';
   const citySetting = await env.DB.prepare(
@@ -516,12 +869,38 @@ async function deviceState(request, env, now) {
     }
   }
 
-  // TODO(M2): 状态签名机制——客户端带 since 签名，未变化回 changed:false；
-  // messages 填当前未读发布批次，weather 填 weather_cache 归一化数据。
+  const rows = await env.DB.prepare(
+    `${PUBLICATION_SELECT} ORDER BY p.publish_at DESC, p.created_at DESC, p.id DESC`,
+  ).all();
+  // 当前有效未读：已发布、到发布时间、未过期、未读、未取消。
+  // 预约到点/过期/已读/取消都会让集合变化，编辑让 updated_at 变化，
+  // 因此签名自然随之改变，无需定时任务触发。
+  const active = rows.results.filter((row) => derivedStatus(row, now) === 'active');
+  const signature = await sha256Base64Url(JSON.stringify({
+    messages: active.map((row) => [row.id, row.pub_updated_at, row.message_updated_at]),
+    city_name: cityName,
+    weather_fetched_at: null, // M5 接入 weather_cache 后填 fetched_at
+  }));
+
+  const since = url ? url.searchParams.get('since') : null;
+  if (since && since === signature) {
+    return json({ changed: false, server_time: now, signature });
+  }
   return json({
     server_time: now,
     changed: true,
-    messages: [],
+    signature,
+    messages: active.map((row) => ({
+      publication_id: row.id,
+      title: row.title,
+      body: row.body,
+      font_size: row.font_size,
+      color: row.color,
+      align: row.align,
+      bold: Boolean(row.bold),
+      publish_at: row.publish_at,
+      expires_at: row.expires_at,
+    })),
     weather: null,
     settings: { city_name: cityName },
     device: { id: device.id, name: device.name },
@@ -530,7 +909,7 @@ async function deviceState(request, env, now) {
 
 async function health(request, env, now) {
   await env.DB.prepare('SELECT 1 AS ok').first();
-  return json({ ok: true, server_time: now, version: 'm1' });
+  return json({ ok: true, server_time: now, version: 'm2' });
 }
 
 // ---------- 路由与 CORS ----------
@@ -548,8 +927,15 @@ const routes = [
     (req, env, now, params) => setDeviceStatus(req, env, now, params, 'disabled')],
   ['POST', /^\/api\/admin\/devices\/(?<id>[^/]+)\/enable$/,
     (req, env, now, params) => setDeviceStatus(req, env, now, params, 'enabled')],
+  ['POST', /^\/api\/admin\/messages$/, createMessage],
+  ['GET', /^\/api\/admin\/messages$/, listMessages],
+  ['GET', /^\/api\/admin\/messages\/(?<id>[^/]+)$/, getMessage],
+  ['PATCH', /^\/api\/admin\/messages\/(?<id>[^/]+)$/, patchMessage],
+  ['POST', /^\/api\/admin\/messages\/(?<id>[^/]+)\/cancel$/, cancelMessage],
+  ['POST', /^\/api\/admin\/messages\/(?<id>[^/]+)\/republish$/, republishMessage],
   ['POST', /^\/api\/device\/pairings$/, createPairing],
   ['GET', /^\/api\/device\/pairings\/(?<id>[^/]+)$/, pairingStatus],
+  ['POST', /^\/api\/device\/messages\/(?<id>[^/]+)\/read$/, markMessageRead],
   ['GET', /^\/api\/device\/state$/, deviceState],
 ];
 
@@ -559,7 +945,7 @@ function corsHeaders(request, env) {
   if (origin !== allowed) return {};
   return {
     'Access-Control-Allow-Origin': allowed,
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
     'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Provisional-Secret',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
@@ -590,7 +976,7 @@ export async function handleRequest(request, env) {
       for (const [key, value] of Object.entries(match.groups || {})) {
         params[key] = decodeURIComponent(value);
       }
-      const response = await handler(request, env, now, params);
+      const response = await handler(request, env, now, params, url);
       for (const [key, value] of Object.entries(cors)) {
         response.headers.set(key, value);
       }

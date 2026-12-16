@@ -1,8 +1,9 @@
 // 内存假 D1：实现 prepare/bind/first/run/all 的最小子集，
-// 足够跑通 M1 全部接口流程。只支持本项目实际用到的 SQL 形态：
+// 足够跑通 M1+M2 全部接口流程。只支持本项目实际用到的 SQL 形态：
 // INSERT（列清单 + ?/字面量）、SELECT（WHERE col op ? AND ...、
-// ORDER BY、LIMIT 1）、UPDATE ... SET ... WHERE ...、DELETE ... WHERE ...、
-// SELECT 1。真实 D1 行为（类型、约束细节）以部署后迁移为准。
+// ORDER BY、LIMIT 1）、带别名投影的 JOIN / LEFT JOIN（ON 等值、
+// WHERE alias.col op ?、多列 ORDER BY）、UPDATE ... SET ... WHERE ...、
+// DELETE ... WHERE ...、SELECT 1。真实 D1 行为以部署后迁移为准。
 
 const UNIQUE_KEYS = {
   admin_users: ['id', 'username'],
@@ -90,6 +91,89 @@ class FakeStatement {
       }
       rows.push(row);
       return { rows: [], changes: 1 };
+    }
+
+    // JOIN / LEFT JOIN：别名投影 + ON 等值 + WHERE alias.col + 多列排序。
+    match = /^SELECT (.+?) FROM (\w+) (\w+)((?: (?:LEFT )?JOIN \w+ \w+ ON \w+\.\w+ = \w+\.\w+)+)(?: WHERE (.+?))?(?: ORDER BY (.+?))?(?: LIMIT (\d+))?$/i.exec(sql);
+    if (match) {
+      const [, selectList, baseTable, baseAlias, joinClause, where, orderBy, limit] = match;
+      let combined = this.db.table(baseTable).map((row) => ({ [baseAlias]: row }));
+      const joinPattern = /(LEFT )?JOIN (\w+) (\w+) ON (\w+)\.(\w+) = (\w+)\.(\w+)/gi;
+      let joinMatch;
+      while ((joinMatch = joinPattern.exec(joinClause)) !== null) {
+        const [, left, table, alias, leftAlias, leftColumn, rightAlias, rightColumn] = joinMatch;
+        const next = [];
+        for (const combo of combined) {
+          const matches = this.db.table(table).filter((row) => {
+            const candidate = { ...combo, [alias]: row };
+            const leftValue = candidate[leftAlias] ? candidate[leftAlias][leftColumn] : null;
+            const rightValue = candidate[rightAlias] ? candidate[rightAlias][rightColumn] : null;
+            return leftValue !== null && leftValue !== undefined && leftValue === rightValue;
+          });
+          if (matches.length) {
+            for (const row of matches) next.push({ ...combo, [alias]: row });
+          } else if (left) {
+            next.push({ ...combo, [alias]: null });
+          }
+        }
+        combined = next;
+      }
+      if (where) {
+        const conditions = where.split(/\s+AND\s+/i).map((part) => {
+          const cond = /^(\w+)\.(\w+)\s*(=|<>|>=|<=|>|<|IS NOT|IS)\s*(.+)$/i.exec(part.trim());
+          if (!cond) throw new Error(`fake-d1: unsupported JOIN WHERE: ${part}`);
+          const [, alias, column, op, rawValue] = cond;
+          const value = parseValue(rawValue, bindings, cursor);
+          return (combo) => {
+            const actual = combo[alias] ? (combo[alias][column] ?? null) : null;
+            switch (op.toUpperCase()) {
+              case '=': return actual === value;
+              case '<>': return actual !== value;
+              case '>': return actual > value;
+              case '<': return actual < value;
+              case '>=': return actual >= value;
+              case '<=': return actual <= value;
+              case 'IS': return actual === value;
+              case 'IS NOT': return actual !== value;
+              default: return false;
+            }
+          };
+        });
+        combined = combined.filter((combo) => conditions.every((c) => c(combo)));
+      }
+      if (orderBy) {
+        const keys = orderBy.split(',').map((part) => {
+          const key = /^(\w+)\.(\w+)\s+(DESC|ASC)$/i.exec(part.trim());
+          if (!key) throw new Error(`fake-d1: unsupported JOIN ORDER BY: ${part}`);
+          return { alias: key[1], column: key[2], desc: key[3].toUpperCase() === 'DESC' };
+        });
+        combined = [...combined].sort((a, b) => {
+          for (const { alias, column, desc } of keys) {
+            const av = a[alias] ? a[alias][column] : null;
+            const bv = b[alias] ? b[alias][column] : null;
+            if (av === bv) continue;
+            if (av === null || av === undefined) return desc ? 1 : -1;
+            if (bv === null || bv === undefined) return desc ? -1 : 1;
+            const cmp = av < bv ? -1 : 1;
+            return desc ? -cmp : cmp;
+          }
+          return 0;
+        });
+      }
+      if (limit) combined = combined.slice(0, Number(limit));
+      const projections = selectList.split(',').map((part) => {
+        const proj = /^(\w+)\.(\w+)(?: AS (\w+))?$/i.exec(part.trim());
+        if (!proj) throw new Error(`fake-d1: unsupported projection: ${part}`);
+        return { alias: proj[1], column: proj[2], name: proj[3] || proj[2] };
+      });
+      const rows = combined.map((combo) => {
+        const row = {};
+        for (const { alias, column, name } of projections) {
+          row[name] = combo[alias] ? (combo[alias][column] ?? null) : null;
+        }
+        return row;
+      });
+      return { rows, changes: 0 };
     }
 
     match = /^SELECT (.+?) FROM (\w+)(?: WHERE (.+?))?(?: ORDER BY (\w+) (DESC|ASC))?(?: LIMIT (\d+))?$/i.exec(sql);
