@@ -4,17 +4,29 @@ import { computed, ref } from 'vue'
 import ClockSettingsModal from '../components/ClockSettingsModal.vue'
 import DigitCompact from '../components/DigitCompact.vue'
 import WeatherCompact from '../components/WeatherCompact.vue'
+import { useDeviceSync } from '../hooks/useDeviceSync'
 import { useTime } from '../hooks/useTime'
 import { useConfigStore } from '../stores/config'
 
 const configStore = useConfigStore()
 const { clockConfig } = storeToRefs(configStore)
 
+const showClockSettings = ref(false)
+const sync = useDeviceSync()
+const { paired, serverOffsetMs } = sync
+const effectiveShowSeconds = computed(() => !paired.value && clockConfig.value.showSeconds)
+const effectiveIs24Hour = computed(() => paired.value || clockConfig.value.is24Hour)
+
 const { h1, h2, m1, m2, lunar, now } = useTime({
-  is24Hour: computed(() => clockConfig.value.is24Hour),
+  is24Hour: effectiveIs24Hour,
+  offsetMs: serverOffsetMs,
+  beijing: paired,
 })
 
-const showClockSettings = ref(false)
+function onClockClick() {
+  if (paired.value) sync.showDeviceInfo.value = true
+  else showClockSettings.value = true
+}
 
 const weekdayNames = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六']
 const monthNames = ['一月', '二月', '三月', '四月', '五月', '六月', '七月', '八月', '九月', '十月', '十一月', '十二月']
@@ -23,7 +35,7 @@ const weekdayLabel = computed(() => weekdayNames[now.value.getDay()])
 const monthLabel = computed(() => monthNames[now.value.getMonth()])
 
 const baseDelay = computed(() => {
-  return clockConfig.value.showSeconds ? 0 : -2
+  return effectiveShowSeconds.value ? 0 : -2
 })
 
 const Math = window.Math
@@ -40,26 +52,26 @@ const Math = window.Math
             color: clockConfig.color,
             opacity: clockConfig.opacity,
           }"
-          @click="showClockSettings = true"
+          @click="onClockClick"
         >
           <DigitCompact
-            v-if="clockConfig.is24Hour || h1 !== 0"
+            v-if="effectiveIs24Hour || h1 !== 0"
             :value="h1"
-            :show-seconds="clockConfig.showSeconds"
+            :show-seconds="effectiveShowSeconds"
             :enable-tilt="false"
-            :trigger="clockConfig.showSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
+            :trigger="effectiveShowSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
             :delay="(5 - baseDelay) * 100"
             class="opacity-95"
           />
           <DigitCompact
             :value="h2"
-            :show-seconds="clockConfig.showSeconds"
+            :show-seconds="effectiveShowSeconds"
             :enable-tilt="false"
-            :trigger="clockConfig.showSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
+            :trigger="effectiveShowSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
             :delay="(4 - baseDelay) * 100"
             class="opacity-95"
             :class="{
-              brightness: clockConfig.is24Hour || (!clockConfig.is24Hour && h1 !== 0),
+              brightness: effectiveIs24Hour || (!effectiveIs24Hour && h1 !== 0),
             }"
           />
 
@@ -69,17 +81,17 @@ const Math = window.Math
 
           <DigitCompact
             :value="m1"
-            :show-seconds="clockConfig.showSeconds"
+            :show-seconds="effectiveShowSeconds"
             :enable-tilt="false"
-            :trigger="clockConfig.showSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
+            :trigger="effectiveShowSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
             :delay="(3 - baseDelay) * 100"
             class="opacity-95"
           />
           <DigitCompact
             :value="m2"
-            :show-seconds="clockConfig.showSeconds"
+            :show-seconds="effectiveShowSeconds"
             :enable-tilt="false"
-            :trigger="clockConfig.showSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
+            :trigger="effectiveShowSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
             :delay="(2 - baseDelay) * 100"
             class="opacity-95 brightness"
           />
@@ -101,7 +113,7 @@ const Math = window.Math
             </span>
           </div>
           <div class="lunar-label">
-            {{ lunar.year }}({{ lunar.yearShengxiao }})年{{ lunar.month }}月{{ lunar.date }}
+            农历{{ lunar.month }}月{{ lunar.date }}
           </div>
           <div v-if="lunar.festival" class="festival-label">
             {{ lunar.festival }}

@@ -4,17 +4,32 @@ import { computed, ref } from 'vue'
 import ClockSettingsModal from '../components/ClockSettingsModal.vue'
 import Digit from '../components/Digit.vue'
 import Weather from '../components/Weather.vue'
+import { useDeviceSync } from '../hooks/useDeviceSync'
 import { useTime } from '../hooks/useTime'
 import { useConfigStore } from '../stores/config'
 
 const configStore = useConfigStore()
 const { clockConfig } = storeToRefs(configStore)
 
+const showClockSettings = ref(false)
+const sync = useDeviceSync()
+const { paired, serverOffsetMs } = sync
+// 已配对：锁定本地设置，固定 24 小时、无秒、非纯时钟模式
+const effectiveShowSeconds = computed(() => !paired.value && clockConfig.value.showSeconds)
+const effectiveIs24Hour = computed(() => paired.value || clockConfig.value.is24Hour)
+const effectiveClockOnly = computed(() => !paired.value && clockConfig.value.clockOnlyMode)
+
 const { h1, h2, m1, m2, s1, s2, lunar, now } = useTime({
-  is24Hour: computed(() => clockConfig.value.is24Hour),
+  is24Hour: effectiveIs24Hour,
+  offsetMs: serverOffsetMs,
+  beijing: paired,
 })
 
-const showClockSettings = ref(false)
+function onClockClick() {
+  if (paired.value) sync.showDeviceInfo.value = true
+  else showClockSettings.value = true
+}
+
 const weekdayNames = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六']
 const weekdayLabel = computed(() => {
   const date = now.value
@@ -22,7 +37,7 @@ const weekdayLabel = computed(() => {
 })
 
 const baseDelay = computed(() => {
-  return clockConfig.value.showSeconds ? 0 : -2
+  return effectiveShowSeconds.value ? 0 : -2
 })
 
 const Math = window.Math
@@ -31,10 +46,10 @@ const Math = window.Math
 <template>
   <div
     class="glass-panel h-screen flex flex-col items-center justify-center text-white w-full overflow-y-auto overflow-x-hidden"
-    :class="{ 'clock-only-mode': clockConfig.clockOnlyMode }"
+    :class="{ 'clock-only-mode': effectiveClockOnly }"
   >
     <!-- 日期与农历 -->
-    <div v-if="!clockConfig.clockOnlyMode" class="flex flex-col sm:flex-row items-center md:items-start w-full justify-center">
+    <div v-if="!effectiveClockOnly" class="flex flex-col sm:flex-row items-center md:items-start w-full justify-center">
       <div class="flex items-center">
         <div class="date-day-big">
           {{ now.getDate() }}
@@ -49,12 +64,9 @@ const Math = window.Math
         </div>
         <div class="flex flex-col">
           <div class="lunar-date-label">
-            {{ lunar.date }}
-            <span v-if="lunar.festival">
-              ·{{ lunar.festival }}
-            </span>
+            农历{{ lunar.month }}月{{ lunar.date }}
           </div>
-          <span class="lunar-year-label">{{ lunar.year }}({{ lunar.yearShengxiao }})年{{ lunar.month }}月</span>
+          <span v-if="lunar.festival" class="lunar-year-label">{{ lunar.festival }}</span>
         </div>
       </div>
     </div>
@@ -62,24 +74,24 @@ const Math = window.Math
     <!-- 时钟显示 -->
     <div
       class="clock-display tabular-nums cursor-pointer transition-all duration-500"
-      :class="{ 'with-seconds': clockConfig.showSeconds }"
+      :class="{ 'with-seconds': effectiveShowSeconds }"
       :style="{ color: clockConfig.color, fontWeight: clockConfig.fontWeight, opacity: clockConfig.opacity }"
-      @click="showClockSettings = true"
+      @click="onClockClick"
     >
       <Digit
-        v-if="clockConfig.is24Hour || h1 !== 0"
-        :value="h1" :show-seconds="clockConfig.showSeconds" :enable-tilt="clockConfig.enableTilt"
-        :trigger="clockConfig.showSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
+        v-if="effectiveIs24Hour || h1 !== 0"
+        :value="h1" :show-seconds="effectiveShowSeconds" :enable-tilt="clockConfig.enableTilt"
+        :trigger="effectiveShowSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
         :delay="(5 - baseDelay) * 100"
         class="opacity-95"
       />
       <Digit
-        :value="h2" :show-seconds="clockConfig.showSeconds" :enable-tilt="clockConfig.enableTilt"
-        :trigger="clockConfig.showSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
+        :value="h2" :show-seconds="effectiveShowSeconds" :enable-tilt="clockConfig.enableTilt"
+        :trigger="effectiveShowSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
         :delay="(4 - baseDelay) * 100"
         class="opacity-95"
         :class="[{
-          brightness: clockConfig.is24Hour || (!clockConfig.is24Hour && h1 !== 0),
+          brightness: effectiveIs24Hour || (!effectiveIs24Hour && h1 !== 0),
         }]"
       />
 
@@ -88,19 +100,19 @@ const Math = window.Math
       </div>
 
       <Digit
-        :value="m1" :show-seconds="clockConfig.showSeconds" :enable-tilt="clockConfig.enableTilt"
-        :trigger="clockConfig.showSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
+        :value="m1" :show-seconds="effectiveShowSeconds" :enable-tilt="clockConfig.enableTilt"
+        :trigger="effectiveShowSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
         :delay="(3 - baseDelay) * 100"
         class="opacity-95"
       />
       <Digit
-        :value="m2" :show-seconds="clockConfig.showSeconds" :enable-tilt="clockConfig.enableTilt"
-        :trigger="clockConfig.showSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
+        :value="m2" :show-seconds="effectiveShowSeconds" :enable-tilt="clockConfig.enableTilt"
+        :trigger="effectiveShowSeconds ? now.getTime() : Math.floor(now.getTime() / 60000)"
         :delay="(2 - baseDelay) * 100"
         class="opacity-95 brightness"
       />
 
-      <template v-if="clockConfig.showSeconds">
+      <template v-if="effectiveShowSeconds">
         <div
           class="clock-separator second-separator"
           :style="{ opacity: clockConfig.opacity * 0.7 }"
@@ -108,13 +120,13 @@ const Math = window.Math
           :
         </div>
         <Digit
-          class="second-digit opacity-60" :value="s1" :show-seconds="clockConfig.showSeconds"
+          class="second-digit opacity-60" :value="s1" :show-seconds="effectiveShowSeconds"
           :trigger="now.getTime()"
           :delay="100"
           :enable-tilt="clockConfig.enableTilt"
         />
         <Digit
-          class="second-digit brightness opacity-60" :value="s2" :show-seconds="clockConfig.showSeconds"
+          class="second-digit brightness opacity-60" :value="s2" :show-seconds="effectiveShowSeconds"
           :trigger="now.getTime()"
           :delay="0"
           :enable-tilt="clockConfig.enableTilt"
@@ -123,7 +135,7 @@ const Math = window.Math
     </div>
 
     <!-- 天气展示 -->
-    <Weather v-if="!clockConfig.clockOnlyMode" />
+    <Weather v-if="!effectiveClockOnly" />
 
     <!-- 时钟设置弹窗 -->
     <ClockSettingsModal :show="showClockSettings" @close="showClockSettings = false" />

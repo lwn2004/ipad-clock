@@ -1,19 +1,62 @@
 <script setup>
 import { Droplets, Thermometer } from 'lucide-vue'
 import { storeToRefs } from 'pinia'
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useDeviceSync } from '../hooks/useDeviceSync'
 import { useWeatherStore } from '../stores/weather'
+import { mapWmoCode } from '../utils/weather'
 import WeatherSettingsModal from './WeatherSettingsModal.vue'
 
 const weatherStore = useWeatherStore()
 const { weatherData, loading, locationText, weatherInfo, refreshInterval } = storeToRefs(weatherStore)
 
+const sync = useDeviceSync()
+const { paired, weather: serverWeather, settings: serverSettings } = sync
+
 const showSettings = ref(false)
 let weatherTimer
+
+function onWeatherClick() {
+  if (paired.value) sync.showDeviceInfo.value = true
+  else showSettings.value = true
+}
+
+const display = computed(() => {
+  if (paired.value) {
+    const w = serverWeather.value
+    const city = (serverSettings.value && serverSettings.value.city_name) || (w && w.city_name) || ''
+    if (!w) {
+      return {
+        info: { text: '天气同步中', icon: mapWmoCode(-1).icon },
+        location: city, precip: null, temp: null, humidity: null,
+      }
+    }
+    return {
+      info: mapWmoCode(w.weather_code, w.is_day === 1),
+      location: city,
+      precip: w.precipitation_probability,
+      temp: w.temperature,
+      humidity: w.humidity,
+    }
+  }
+  const wd = weatherData.value
+  return {
+    info: weatherInfo.value,
+    location: locationText.value,
+    precip: wd ? wd.hourly.precipitation_probability[wd.current_hour_index] : null,
+    temp: wd ? wd.current.temperature_2m : null,
+    humidity: wd ? wd.current.relative_humidity_2m : null,
+  }
+})
+
+function fmt(value) {
+  return value === null || value === undefined ? '--' : Math.round(value)
+}
 
 function setupTimer() {
   if (weatherTimer)
     clearInterval(weatherTimer)
+  if (paired.value) return
   weatherTimer = window.setInterval(weatherStore.updateWeather, refreshInterval.value * 60 * 1000)
 }
 
@@ -21,8 +64,18 @@ watch(refreshInterval, () => {
   setupTimer()
 })
 
+watch(paired, (isPaired) => {
+  if (isPaired) {
+    if (weatherTimer) clearInterval(weatherTimer)
+  }
+  else {
+    weatherStore.updateWeather()
+    setupTimer()
+  }
+})
+
 onMounted(() => {
-  weatherStore.updateWeather()
+  if (!paired.value) weatherStore.updateWeather()
   setupTimer()
 })
 
@@ -37,22 +90,22 @@ const Math = window.Math
   <div class="w-full">
     <div
       class="weather-compact"
-      :class="{ 'is-loading': loading }"
-      @click.stop.prevent="showSettings = true"
+      :class="{ 'is-loading': !paired && loading }"
+      @click.stop.prevent="onWeatherClick"
     >
       <div class="weather-status">
         <div class="weather-icon">
-          <img :src="weatherInfo.icon" :alt="weatherInfo.text" class="w-full h-full object-contain" draggable="false">
+          <img :src="display.info.icon" :alt="display.info.text" class="w-full h-full object-contain" draggable="false">
         </div>
         <div>
           <div class="weather-text">
-            {{ weatherInfo.text }}
+            {{ display.info.text }}
           </div>
           <div class="location-text">
-            {{ locationText }}
+            {{ display.location }}
             · 降雨
             <span class="rain-val">
-              {{ weatherData ? weatherData.hourly.precipitation_probability[weatherData.current_hour_index] : '--' }}%
+              {{ fmt(display.precip) }}%
             </span>
           </div>
         </div>
@@ -61,7 +114,7 @@ const Math = window.Math
       <div class="weather-metrics">
         <div class="metric-item">
           <div class="metric-value">
-            {{ weatherData ? Math.round(weatherData.current.temperature_2m) : '--' }}
+            {{ fmt(display.temp) }}
           </div>
           <div class="metric-unit">
             <div class="unit-label">
@@ -72,7 +125,7 @@ const Math = window.Math
         </div>
         <div class="metric-item metric-humidity">
           <div class="metric-value">
-            {{ weatherData ? weatherData.current.relative_humidity_2m : '--' }}
+            {{ fmt(display.humidity) }}
           </div>
           <div class="metric-unit">
             <div class="unit-label">
