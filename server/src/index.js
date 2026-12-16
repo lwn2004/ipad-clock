@@ -78,7 +78,11 @@ function errorJson(error) {
 
 async function parseJsonBody(request, maxBytes = MAX_BODY_BYTES) {
   const text = await request.text();
-  if (text.length > maxBytes) fail(413, 'body_too_large', '请求体过大');
+  // 按 UTF-8 字节数判上限，与备份导出超限警告同口径（中文备份
+  // 字符数远小于字节数，按字符判会让超限备份恢复时才被拒/误判）。
+  if (new TextEncoder().encode(text).length > maxBytes) {
+    fail(413, 'body_too_large', '请求体过大');
+  }
   if (!text) return {};
   try {
     const data = JSON.parse(text);
@@ -589,6 +593,21 @@ async function weatherCityStillCurrent(env, latitude, longitude) {
   return current.latitude === latitude && current.longitude === longitude;
 }
 
+// 条件写入：写前复查 + 写后复查。只写前复查有毫秒级 TOCTOU 窗口
+// （复查通过后、写入前城市被改，旧天气仍写回）。写后发现城市已变，
+// 只删自己刚写的那行（坐标+fetched_at+status 匹配，不误删并发的
+// 新城市缓存）。返回是否真正写入。
+async function writeWeatherCacheIfCityCurrent(env, fields, latitude, longitude) {
+  if (!await weatherCityStillCurrent(env, latitude, longitude)) return false;
+  await writeWeatherCache(env, fields);
+  if (await weatherCityStillCurrent(env, latitude, longitude)) return true;
+  await env.DB.prepare(
+    'DELETE FROM weather_cache WHERE id = ? AND latitude = ? AND longitude = ? AND status = ? AND fetched_at IS ?',
+  ).bind(1, fields.latitude, fields.longitude, fields.status, fields.fetched_at).run();
+  console.error('weather cache write rolled back: city changed during write');
+  return false;
+}
+
 // 抓取并缓存天气。forecast 失败：保留旧缓存（只更新 status/error），抛错。
 // AQI 失败：存无 AQI 的新数据（us_aqi=null）——天气主体更新优先，
 // 旧 AQI 可能是旧城市/旧时段的，留着比没有更误导。
@@ -614,18 +633,16 @@ export async function refreshWeather(env, now = Date.now(), fetchImpl = null) {
     }
   } catch (error) {
     console.error('weather forecast fetch failed:', error.message);
-    if (await weatherCityStillCurrent(env, latitude, longitude)) {
-      const old = await readWeatherCache(env);
-      await writeWeatherCache(env, {
-        city_name: old ? old.city_name : settings.city_name,
-        latitude: old ? old.latitude : latitude,
-        longitude: old ? old.longitude : longitude,
-        payload_json: old ? old.payload_json : null,
-        fetched_at: old ? old.fetched_at : null,
-        status: 'error',
-        error: String(error.message || error).slice(0, 200),
-      });
-    }
+    const old = await readWeatherCache(env);
+    await writeWeatherCacheIfCityCurrent(env, {
+      city_name: old ? old.city_name : settings.city_name,
+      latitude: old ? old.latitude : latitude,
+      longitude: old ? old.longitude : longitude,
+      payload_json: old ? old.payload_json : null,
+      fetched_at: old ? old.fetched_at : null,
+      status: 'error',
+      error: String(error.message || error).slice(0, 200),
+    }, latitude, longitude);
     await auditLog(env, now, 'weather_refresh_failed',
       `天气抓取失败（${settings.city_name}）：${String(error.message || error).slice(0, 120)}`);
     throw error;
@@ -661,11 +678,7 @@ export async function refreshWeather(env, now = Date.now(), fetchImpl = null) {
     us_aqi: usAqi,
     fetched_at: now,
   };
-  if (!await weatherCityStillCurrent(env, latitude, longitude)) {
-    console.error('weather fetch discarded: city changed during fetch');
-    return null;
-  }
-  await writeWeatherCache(env, {
+  const written = await writeWeatherCacheIfCityCurrent(env, {
     city_name: settings.city_name,
     latitude,
     longitude,
@@ -673,7 +686,11 @@ export async function refreshWeather(env, now = Date.now(), fetchImpl = null) {
     fetched_at: now,
     status: 'ok',
     error: null,
-  });
+  }, latitude, longitude);
+  if (!written) {
+    console.error('weather fetch discarded: city changed during fetch');
+    return null;
+  }
   return payload;
 }
 
@@ -1498,6 +1515,22 @@ function presetFieldsMatch(preset, fields) {
     && fields.once_date === null;
 }
 
+// 把日期规则纠正为预置定义（其余字段保留）。PR #11 前被改过规则
+// 的旧预置行靠它修复：PATCH 改其他字段时顺带纠正、恢复错配备份
+// 时纠正并警告，不再整体锁死/拒绝。
+function correctPresetFields(preset, fields) {
+  return {
+    ...fields,
+    calendar_type: preset.calendar_type,
+    month: preset.month ?? null,
+    day: preset.day ?? null,
+    nth: preset.nth ?? null,
+    weekday: preset.weekday ?? null,
+    is_leap_month: 0,
+    once_date: null,
+  };
+}
+
 async function insertReminder(env, fields, presetKey, now) {
   const id = randomId();
   await env.DB.prepare(
@@ -1546,12 +1579,26 @@ async function patchReminder(request, env, now, params) {
     .bind(params.id).first();
   if (!existing) fail(404, 'reminder_not_found', '提醒不存在');
   const body = await parseJsonBody(request);
-  const fields = parseReminder(body, existing);
-  if (existing.preset_key) {
-    const preset = REMINDER_PRESETS.find((item) => item.key === existing.preset_key);
-    if (preset && !presetFieldsMatch(preset, fields)) {
+  const preset = existing.preset_key
+    ? REMINDER_PRESETS.find((item) => item.key === existing.preset_key)
+    : null;
+  // 旧错配行（PR #11 前改过规则）：先按预置定义纠正 base 再合并
+  // 校验，否则连改标题都会被旧错配值挡住、永远修不回来。
+  const existingMismatched = preset && !presetFieldsMatch(preset, existing);
+  const parseBase = existingMismatched
+    ? { ...existing, ...correctPresetFields(preset, existing) }
+    : existing;
+  let fields = parseReminder(body, parseBase);
+  let corrected = false;
+  if (preset && !presetFieldsMatch(preset, fields)) {
+    if (!existingMismatched) {
+      // 原本正确的预置行试图改日期规则：仍拒绝，防改成别的日期。
       fail(400, 'invalid_field', '预置提醒的日期规则不能修改（可改标题、提前天数等）');
     }
+    fields = correctPresetFields(preset, fields);
+    corrected = true;
+  } else if (existingMismatched) {
+    corrected = true;
   }
   // updated_at 单调递增，保证同毫秒编辑也改变 state 签名。
   const updatedAt = Math.max(now, existing.updated_at + 1);
@@ -1566,7 +1613,8 @@ async function patchReminder(request, env, now, params) {
   ).run();
   const row = await env.DB.prepare('SELECT * FROM reminders WHERE id = ?')
     .bind(params.id).first();
-  await auditLog(env, now, 'reminder_update', `编辑提醒「${fields.title}」`);
+  await auditLog(env, now, 'reminder_update',
+    `编辑提醒「${fields.title}」${corrected ? '（日期规则已纠正为预置定义）' : ''}`);
   return json(publicReminder(row, beijingToday(now)), 200, headers);
 }
 
@@ -2076,6 +2124,7 @@ function validateBackup(body) {
   const reminderRows = checkRows(body, 'reminders');
   const reminderIds = checkUniqueIds(reminderRows, 'reminders');
   const presetKeys = new Set();
+  const warnings = [];
   const reminders = reminderRows.map((row) => {
     const presetKey = row.preset_key ?? null;
     if (presetKey !== null) {
@@ -2099,7 +2148,10 @@ function validateBackup(body) {
     if (presetKey) {
       const preset = REMINDER_PRESETS.find((item) => item.key === presetKey);
       if (!presetFieldsMatch(preset, fields)) {
-        backupFail('reminders 预置日期规则与预置定义不一致');
+        // 旧错配预置行不整体拒绝：纠正为预置定义并警告，
+        // 否则 PR #11 前导出的备份永远恢复不了。
+        fields = correctPresetFields(preset, fields);
+        warnings.push(`预置提醒「${fields.title}」日期规则已纠正为预置定义`);
       }
     }
     return {
@@ -2135,6 +2187,7 @@ function validateBackup(body) {
 
   return {
     settings, devices, messages, publications, messageReads, reminders, reminderReads,
+    warnings,
   };
 }
 
@@ -2231,8 +2284,9 @@ async function restoreBackup(request, env, now) {
     devices: data.devices.length,
   };
   await auditLog(env, now, 'restore',
-    `覆盖恢复备份（消息 ${counts.messages} 条、提醒 ${counts.reminders} 条、设备 ${counts.devices} 台）`);
-  return json({ ok: true, counts }, 200, headers);
+    `覆盖恢复备份（消息 ${counts.messages} 条、提醒 ${counts.reminders} 条、设备 ${counts.devices} 台）`
+    + (data.warnings.length ? `；警告：${data.warnings.join('；')}` : ''));
+  return json({ ok: true, counts, warnings: data.warnings }, 200, headers);
 }
 
 // 日志分页下推 SQL：倒序（created_at、id），cursor 用行值比较

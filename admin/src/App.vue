@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api, setUnauthorizedHandler } from './api.js'
 import { beijingLocalToEpoch, epochToBeijingLocal, formatAgo, formatBeijing } from './time.js'
 
@@ -139,7 +139,9 @@ async function logout() {
 const home = reactive({
   online: 0, devices: 0, unread: 0, unreadCapped: false, loading: false,
   weather: null, weatherRefreshing: false,
-  paused: false, pausedUntil: null, pauseBusy: false, pauseUntilLocal: '',
+  // pauseKnown：暂停状态是否成功加载过。首次加载失败时状态未知，
+  // 按钮保持禁用防误点覆盖原定恢复时间（徽标显示「状态未知」）。
+  paused: false, pausedUntil: null, pauseBusy: false, pauseUntilLocal: '', pauseKnown: false,
 })
 
 // WMO 天气代码中文描述，与时钟前端 src/utils/weather.js 同口径。
@@ -165,7 +167,9 @@ async function loadHome() {
     return
   home.loading = true
   try {
-    const [devicesResult, activeResult, weatherResult, settingsResult] = await Promise.all([
+    // allSettled：某个接口失败不拖垮其他卡片；暂停状态只要设置
+    // 接口成功就可知，失败则保持未知（按钮禁用，见模板）。
+    const [devicesResult, activeResult, weatherResult, settingsResult] = await Promise.allSettled([
       api('/api/admin/devices'),
       // 复用消息列表接口数未读：limit=100，满页时显示 100+。
       // 家庭规模够用，不为一个数字加汇总接口；量大了再加。
@@ -173,19 +177,25 @@ async function loadHome() {
       api('/api/admin/weather'),
       api('/api/admin/settings'),
     ])
-    // 暂停操作进行中时不让旧的加载结果覆盖暂停状态。
-    if (!home.pauseBusy) {
-      home.paused = Boolean(settingsResult.paused)
-      home.pausedUntil = settingsResult.paused_until ?? null
+    if (settingsResult.status === 'fulfilled' && !home.pauseBusy) {
+      home.paused = Boolean(settingsResult.value.paused)
+      home.pausedUntil = settingsResult.value.paused_until ?? null
+      home.pauseKnown = true
     }
-    home.weather = weatherResult.weather
-    home.devices = devicesResult.devices.length
-    home.online = devicesResult.devices.filter(d => d.online).length
-    home.unread = activeResult.publications.length
-    home.unreadCapped = Boolean(activeResult.next_cursor)
-  }
-  catch (error) {
-    showToast(error.message)
+    if (weatherResult.status === 'fulfilled')
+      home.weather = weatherResult.value.weather
+    if (devicesResult.status === 'fulfilled') {
+      home.devices = devicesResult.value.devices.length
+      home.online = devicesResult.value.devices.filter(d => d.online).length
+    }
+    if (activeResult.status === 'fulfilled') {
+      home.unread = activeResult.value.publications.length
+      home.unreadCapped = Boolean(activeResult.value.next_cursor)
+    }
+    const failed = [devicesResult, activeResult, weatherResult, settingsResult]
+      .find(result => result.status === 'rejected')
+    if (failed)
+      showToast(failed.reason.message)
   }
   finally {
     home.loading = false
@@ -198,7 +208,11 @@ async function refreshWeather() {
   try {
     const result = await api('/api/admin/weather/refresh', { method: 'POST' })
     home.weather = result.weather
-    showToast(result.refreshed ? '天气已更新' : '刚更新过，5 分钟内不重复抓取')
+    showToast(result.refreshed
+      ? '天气已更新'
+      : result.reason === 'city_changed'
+        ? '抓取期间城市已变更，旧城市天气已丢弃，请再刷新一次'
+        : '刚更新过，5 分钟内不重复抓取')
   }
   catch (error) {
     showToast(error.message)
@@ -227,6 +241,7 @@ async function pauseDisplay(until) {
     const result = await api('/api/admin/pause', { method: 'POST', body: { until } })
     home.paused = result.paused
     home.pausedUntil = result.paused_until
+    home.pauseKnown = true
     showToast(wasPaused ? '已修改暂停时间' : '已暂停显示')
   }
   catch (error) {
@@ -252,6 +267,7 @@ async function resumeDisplay() {
     const result = await api('/api/admin/resume', { method: 'POST', body: {} })
     home.paused = result.paused
     home.pausedUntil = result.paused_until
+    home.pauseKnown = true
     showToast('已恢复显示')
   }
   catch (error) {
@@ -395,6 +411,43 @@ function openRepublish(pub) {
 
 const editingActive = computed(() => formMode.value === 'edit' && form.originalStatus === 'active')
 const previewFontSize = computed(() => FONT_SIZES.find(f => f.key === form.font_size)?.preview || 28)
+
+// 真实预览：iframe 嵌时钟页预览模式，表单变化 postMessage 同步。
+// iframe 加载完成前显示模拟预览兜底（时钟页不可达时也不空白）。
+const PREVIEW_ORIGIN = 'https://lwn2004.github.io'
+const previewFrame = ref(null)
+const previewFrameLoaded = ref(false)
+
+function sendPreview() {
+  const frame = previewFrame.value
+  if (!frame || !frame.contentWindow)
+    return
+  frame.contentWindow.postMessage({
+    type: 'ipad-clock-preview',
+    message: {
+      title: form.title,
+      body: form.body,
+      font_size: form.font_size,
+      color: form.color,
+      align: form.align,
+      bold: form.bold,
+    },
+  }, PREVIEW_ORIGIN)
+}
+
+function onPreviewFrameLoad() {
+  previewFrameLoaded.value = true
+  sendPreview()
+}
+
+watch(
+  () => [form.title, form.body, form.font_size, form.color, form.align, form.bold],
+  () => sendPreview(),
+)
+watch(formVisible, (visible) => {
+  if (!visible)
+    previewFrameLoaded.value = false
+})
 const titleCount = computed(() => [...form.title].length)
 const bodyCount = computed(() => [...form.body].length)
 
@@ -655,7 +708,11 @@ async function selectCity(city) {
     try {
       const weather = await api('/api/admin/weather/refresh', { method: 'POST' })
       home.weather = weather.weather
-      showToast(`已切换到${result.city_name}，天气已更新`)
+      showToast(weather.refreshed
+        ? `已切换到${result.city_name}，天气已更新`
+        : weather.reason === 'city_changed'
+          ? `已切换到${result.city_name}，抓取期间城市又被改动，请在首页刷新天气`
+          : `已切换到${result.city_name}，天气刚更新过`)
     }
     catch {
       showToast(`已切换到${result.city_name}，天气刷新失败，稍后在首页重试`)
@@ -893,7 +950,12 @@ async function exportBackup() {
     link.download = match ? match[1] : 'ipad-clock-backup.json'
     link.click()
     URL.revokeObjectURL(url)
-    showToast('备份已导出')
+    // 服务端超限自检警告头：备份已下载，但可能超过恢复上限，
+    // 必须明确提示，不能等恢复失败才知道。
+    if (response.headers.get('X-Backup-Warning'))
+      showToast('备份已导出，但超过恢复上限（5MB 或单表 1 万行），恢复时可能被拒绝')
+    else
+      showToast('备份已导出')
   }
   catch (error) {
     showToast(error.message)
@@ -927,7 +989,10 @@ async function onRestoreFile(event) {
     const result = await api('/api/admin/restore', { method: 'POST', body: backup })
     showToast(
       `恢复完成：消息 ${result.counts.messages} 条、提醒 ${result.counts.reminders} 条、`
-      + `设备 ${result.counts.devices} 台（需重新配对）`,
+      + `设备 ${result.counts.devices} 台（需重新配对）`
+      + (result.warnings && result.warnings.length
+        ? `；警告：${result.warnings.join('；')}`
+        : ''),
     )
     loadSettings()
     loadHome()
@@ -980,6 +1045,11 @@ let logsSeq = 0
 async function loadLogs(reset = true) {
   const seq = ++logsSeq
   logsLoading.value = true
+  // 切筛选先清旧列表：加载失败时不残留上一个筛选的结果混表。
+  if (reset) {
+    logList.value = []
+    logCursor.value = null
+  }
   try {
     const params = new URLSearchParams({ limit: '30' })
     if (logType.value)
@@ -993,8 +1063,13 @@ async function loadLogs(reset = true) {
     logCursor.value = result.next_cursor
   }
   catch (error) {
-    if (seq === logsSeq)
+    if (seq === logsSeq) {
+      if (reset) {
+        logList.value = []
+        logCursor.value = null
+      }
       showToast(error.message)
+    }
   }
   finally {
     if (seq === logsSeq)
@@ -1103,32 +1178,36 @@ function navigate(name) {
         <section class="card">
           <div class="row between">
             <h3>显示暂停</h3>
-            <span class="badge" :data-status="home.paused ? 'scheduled' : 'active'">
-              {{ home.loading ? '加载中…' : (home.paused ? '暂停中' : '正常显示') }}
+            <span class="badge" :data-status="home.paused && home.pauseKnown ? 'scheduled' : 'active'">
+              {{ home.loading ? '加载中…' : (!home.pauseKnown ? '状态未知' : (home.paused ? '暂停中' : '正常显示')) }}
             </span>
           </div>
-          <!-- 加载中禁用暂停相关操作：状态未知时误点会覆盖原定恢复时间 -->
-          <template v-if="home.paused">
+          <!-- 加载中/状态未知时禁用暂停操作：误点会覆盖原定恢复时间 -->
+          <template v-if="!home.pauseKnown && !home.loading">
+            <p class="muted">暂停状态加载失败，为防误操作已禁用暂停按钮。</p>
+            <button class="primary" @click="loadHome">重试加载</button>
+          </template>
+          <template v-else-if="home.paused">
             <p class="muted">{{ pauseUntilText() }}。时钟与天气照常显示。</p>
             <label>新恢复时间（北京时间）
-              <input v-model="home.pauseUntilLocal" type="datetime-local" :disabled="home.loading || home.pauseBusy">
+              <input v-model="home.pauseUntilLocal" type="datetime-local" :disabled="home.loading || home.pauseBusy || !home.pauseKnown">
             </label>
             <div class="row">
-              <button :disabled="home.loading || home.pauseBusy" @click="pauseUntilTime">改期到该时间</button>
-              <button :disabled="home.loading || home.pauseBusy" @click="pauseDisplay(null)">转无限期</button>
+              <button :disabled="home.loading || home.pauseBusy || !home.pauseKnown" @click="pauseUntilTime">改期到该时间</button>
+              <button :disabled="home.loading || home.pauseBusy || !home.pauseKnown" @click="pauseDisplay(null)">转无限期</button>
             </div>
-            <button class="primary" :disabled="home.loading || home.pauseBusy" @click="resumeDisplay">
+            <button class="primary" :disabled="home.loading || home.pauseBusy || !home.pauseKnown" @click="resumeDisplay">
               {{ home.pauseBusy ? '处理中…' : '立即恢复' }}
             </button>
           </template>
           <template v-else>
             <p class="muted">暂停期间 iPad 只显示时钟与天气，不显示消息与提醒；恢复后未过期的继续显示。</p>
             <label>恢复时间（北京时间，可选）
-              <input v-model="home.pauseUntilLocal" type="datetime-local" :disabled="home.loading || home.pauseBusy">
+              <input v-model="home.pauseUntilLocal" type="datetime-local" :disabled="home.loading || home.pauseBusy || !home.pauseKnown">
             </label>
             <div class="row">
-              <button :disabled="home.loading || home.pauseBusy" @click="pauseUntilTime">暂停到该时间</button>
-              <button :disabled="home.loading || home.pauseBusy" @click="pauseDisplay(null)">无限期暂停</button>
+              <button :disabled="home.loading || home.pauseBusy || !home.pauseKnown" @click="pauseUntilTime">暂停到该时间</button>
+              <button :disabled="home.loading || home.pauseBusy || !home.pauseKnown" @click="pauseDisplay(null)">无限期暂停</button>
             </div>
           </template>
         </section>
@@ -1224,8 +1303,16 @@ function navigate(name) {
             </div>
           </div>
 
-          <!-- 预览：后台内模拟 iPad 消息模式；M3 时钟页接入后换 iframe 真实页 -->
-          <div class="preview">
+          <!-- 预览：iframe 嵌真实时钟页预览模式，加载完成前模拟预览兜底 -->
+          <iframe
+            v-show="previewFrameLoaded"
+            ref="previewFrame"
+            class="preview-frame"
+            src="https://lwn2004.github.io/ipad-clock/?preview=1"
+            title="iPad 预览"
+            @load="onPreviewFrameLoad"
+          />
+          <div v-if="!previewFrameLoaded" class="preview">
             <div
               class="preview-message"
               :style="{
