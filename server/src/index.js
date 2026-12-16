@@ -24,6 +24,11 @@ const ONLINE_THRESHOLD_MS = 60 * 1000;
 const LAST_SEEN_WRITE_INTERVAL_MS = 30 * 1000;
 const BOOTSTRAP_MAX_FAILURES = 10;
 const BOOTSTRAP_LOCK_WINDOW_MS = 10 * 60 * 1000;
+// login_failure 审计限流：锁定按 IP+用户名计数，轮换用户名可绕过，
+// 若每次失败都写审计日志会被刷爆（保留 1 年）。同一 IP 10 分钟内
+// 最多记 20 条审计；login_attempts 原始记录照常写，取证不丢。
+const LOGIN_FAILURE_AUDIT_WINDOW_MS = 10 * 60 * 1000;
+const LOGIN_FAILURE_AUDIT_MAX = 20;
 const MAX_BODY_BYTES = 16 * 1024;
 const RESTORE_MAX_BODY_BYTES = 5 * 1024 * 1024;
 // 无限期暂停的哨兵值（2100-01-01 UTC）：paused_until 为 null=未暂停、
@@ -276,7 +281,19 @@ async function login(request, env, now) {
   }
   await recordAttempt(env, 'login', request, username, ok, now);
   if (!ok) {
-    await auditLog(env, now, 'login_failure', `登录失败（用户名 ${username}）`);
+    // 审计限流：按 IP 数窗口内失败次数（含本次，LIMIT 截断防大查询），
+    // 超过上限不再写审计日志；login_attempts 已照常记录。
+    try {
+      const recent = await env.DB.prepare(
+        'SELECT created_at FROM login_attempts WHERE kind = ? AND ip = ? AND success = 0 AND created_at > ? LIMIT ?',
+      ).bind('login', ip, now - LOGIN_FAILURE_AUDIT_WINDOW_MS,
+        LOGIN_FAILURE_AUDIT_MAX + 1).all();
+      if (recent.results.length <= LOGIN_FAILURE_AUDIT_MAX) {
+        await auditLog(env, now, 'login_failure', `登录失败（用户名 ${username}）`);
+      }
+    } catch (error) {
+      console.error('login failure audit failed:', error.message);
+    }
     fail(401, 'invalid_credentials', '用户名或密码不正确');
   }
   await auditLog(env, now, 'login_success', `登录成功（用户名 ${username}）`);
@@ -351,10 +368,10 @@ function isValidLongitude(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= -180 && value <= 180;
 }
 
-async function readSettings(env) {
-  const rows = await env.DB.prepare('SELECT key, value_json FROM settings').all();
+// 从 settings 行归一化有效设置（readSettings 与备份快照共用）。
+function settingsFromRows(rows) {
   const stored = {};
-  for (const row of rows.results) {
+  for (const row of rows) {
     try {
       stored[row.key] = JSON.parse(row.value_json);
     } catch {
@@ -376,6 +393,11 @@ async function readSettings(env) {
     };
   }
   return { ...DEFAULT_CITY, paused_until: pausedUntil };
+}
+
+async function readSettings(env) {
+  const rows = await env.DB.prepare('SELECT key, value_json FROM settings').all();
+  return settingsFromRows(rows.results);
 }
 
 async function writeSetting(env, key, value, now) {
@@ -559,6 +581,14 @@ async function writeWeatherCache(env, fields) {
   }
 }
 
+// 抓取在途时城市可能被改（恢复备份/后台换城）：写缓存前复查
+// 当前 settings 坐标与抓取时一致，不一致放弃写入，防旧城市天气写回
+// （恢复已清 weather_cache，写回会让新城市顶着旧天气到下个整点）。
+async function weatherCityStillCurrent(env, latitude, longitude) {
+  const current = await readSettings(env);
+  return current.latitude === latitude && current.longitude === longitude;
+}
+
 // 抓取并缓存天气。forecast 失败：保留旧缓存（只更新 status/error），抛错。
 // AQI 失败：存无 AQI 的新数据（us_aqi=null）——天气主体更新优先，
 // 旧 AQI 可能是旧城市/旧时段的，留着比没有更误导。
@@ -584,16 +614,18 @@ export async function refreshWeather(env, now = Date.now(), fetchImpl = null) {
     }
   } catch (error) {
     console.error('weather forecast fetch failed:', error.message);
-    const old = await readWeatherCache(env);
-    await writeWeatherCache(env, {
-      city_name: old ? old.city_name : settings.city_name,
-      latitude: old ? old.latitude : latitude,
-      longitude: old ? old.longitude : longitude,
-      payload_json: old ? old.payload_json : null,
-      fetched_at: old ? old.fetched_at : null,
-      status: 'error',
-      error: String(error.message || error).slice(0, 200),
-    });
+    if (await weatherCityStillCurrent(env, latitude, longitude)) {
+      const old = await readWeatherCache(env);
+      await writeWeatherCache(env, {
+        city_name: old ? old.city_name : settings.city_name,
+        latitude: old ? old.latitude : latitude,
+        longitude: old ? old.longitude : longitude,
+        payload_json: old ? old.payload_json : null,
+        fetched_at: old ? old.fetched_at : null,
+        status: 'error',
+        error: String(error.message || error).slice(0, 200),
+      });
+    }
     await auditLog(env, now, 'weather_refresh_failed',
       `天气抓取失败（${settings.city_name}）：${String(error.message || error).slice(0, 120)}`);
     throw error;
@@ -629,6 +661,10 @@ export async function refreshWeather(env, now = Date.now(), fetchImpl = null) {
     us_aqi: usAqi,
     fetched_at: now,
   };
+  if (!await weatherCityStillCurrent(env, latitude, longitude)) {
+    console.error('weather fetch discarded: city changed during fetch');
+    return null;
+  }
   await writeWeatherCache(env, {
     city_name: settings.city_name,
     latitude,
@@ -671,10 +707,16 @@ async function refreshWeatherEndpoint(request, env, now) {
   if (sameCity && cache.fetched_at && now - cache.fetched_at < WEATHER_REFRESH_MIN_INTERVAL_MS) {
     return json(weatherResponse(cache, { refreshed: false, reason: 'rate_limited' }), 200, headers);
   }
+  let payload;
   try {
-    await refreshWeather(env, now);
+    payload = await refreshWeather(env, now);
   } catch {
     fail(502, 'upstream_error', '天气服务暂时不可用，已保留上次数据');
+  }
+  if (payload === null) {
+    // 抓取期间城市被改，旧城市结果已丢弃；回当前缓存并注明。
+    return json(weatherResponse(await readWeatherCache(env),
+      { refreshed: false, reason: 'city_changed' }), 200, headers);
   }
   return json(weatherResponse(await readWeatherCache(env), { refreshed: true }), 200, headers);
 }
@@ -1443,6 +1485,19 @@ function parseReminder(body, base = null) {
   return result;
 }
 
+// 预置行的日期规则必须与预置定义一致（title/kind/advance_days/
+// start_year/enabled 可改）：防恢复错配备份（如清明配公历 1/1）或
+// PATCH 把预置改成别的日期后后台改不回来。
+function presetFieldsMatch(preset, fields) {
+  return fields.calendar_type === preset.calendar_type
+    && fields.month === (preset.month ?? null)
+    && fields.day === (preset.day ?? null)
+    && fields.nth === (preset.nth ?? null)
+    && fields.weekday === (preset.weekday ?? null)
+    && !fields.is_leap_month
+    && fields.once_date === null;
+}
+
 async function insertReminder(env, fields, presetKey, now) {
   const id = randomId();
   await env.DB.prepare(
@@ -1492,6 +1547,12 @@ async function patchReminder(request, env, now, params) {
   if (!existing) fail(404, 'reminder_not_found', '提醒不存在');
   const body = await parseJsonBody(request);
   const fields = parseReminder(body, existing);
+  if (existing.preset_key) {
+    const preset = REMINDER_PRESETS.find((item) => item.key === existing.preset_key);
+    if (preset && !presetFieldsMatch(preset, fields)) {
+      fail(400, 'invalid_field', '预置提醒的日期规则不能修改（可改标题、提前天数等）');
+    }
+  }
   // updated_at 单调递增，保证同毫秒编辑也改变 state 签名。
   const updatedAt = Math.max(now, existing.updated_at + 1);
   await env.DB.prepare(
@@ -1789,19 +1850,30 @@ async function deviceState(request, env, now, params, url) {
 
 const BACKUP_MAX_ROWS = 10000;
 
-async function selectAll(env, table) {
-  const rows = await env.DB.prepare(`SELECT * FROM ${table}`).all();
-  return rows.results;
-}
-
 // 备份导出：只含业务数据，不含密码哈希、会话、设备令牌哈希、
 // 配对码、天气缓存。devices 只导出名称/状态等展示字段，
-// 恢复后令牌失效、需重新配对。
+// 恢复后令牌失效、需重新配对。7 张表用一个 D1 batch 取一致
+// 快照，避免导出期间并发改动产生悬空引用、恢复时才发现。
 async function exportBackup(request, env, now) {
   const { headers } = await requireAdmin(request, env, now);
-  const settings = await readSettings(env);
+  const tables = [
+    'settings', 'devices', 'messages', 'message_publications',
+    'message_reads', 'reminders', 'reminder_reads',
+  ];
+  const statements = tables.map((table) => (table === 'settings'
+    ? env.DB.prepare('SELECT key, value_json FROM settings')
+    : env.DB.prepare(`SELECT * FROM ${table}`)));
+  let snapshot;
+  if (typeof env.DB.batch === 'function') {
+    snapshot = (await env.DB.batch(statements)).map((result) => result.results);
+  } else {
+    snapshot = [];
+    for (const statement of statements) snapshot.push((await statement.all()).results);
+  }
+  const [settingRows, devices, messages, publications, messageReads,
+    reminders, reminderReads] = snapshot;
+  const settings = settingsFromRows(settingRows);
   const { paused_until: pausedUntil } = pauseState(settings, now);
-  const devices = await selectAll(env, 'devices');
   const backup = {
     version: 1,
     exported_at: now,
@@ -1811,11 +1883,11 @@ async function exportBackup(request, env, now) {
       longitude: settings.longitude,
       paused_until: pausedUntil,
     },
-    messages: await selectAll(env, 'messages'),
-    message_publications: await selectAll(env, 'message_publications'),
-    message_reads: await selectAll(env, 'message_reads'),
-    reminders: await selectAll(env, 'reminders'),
-    reminder_reads: await selectAll(env, 'reminder_reads'),
+    messages,
+    message_publications: publications,
+    message_reads: messageReads,
+    reminders,
+    reminder_reads: reminderReads,
     devices: devices.map((device) => ({
       id: device.id,
       name: device.name,
@@ -1824,15 +1896,26 @@ async function exportBackup(request, env, now) {
       last_seen_at: device.last_seen_at ?? null,
     })),
   };
+  const serialized = JSON.stringify(backup, null, 2);
+  // 导出自检：超过恢复上限（5MB 或任一表 >10000 行）的备份恢复
+  // 时会被拒绝。仍允许下载（数据先保住），但响应头与日志警告。
+  const oversized = new TextEncoder().encode(serialized).length > RESTORE_MAX_BODY_BYTES
+    || [backup.messages, backup.message_publications, backup.message_reads,
+      backup.reminders, backup.reminder_reads, backup.devices]
+      .some((rows) => rows.length > BACKUP_MAX_ROWS);
   await auditLog(env, now, 'backup_export',
-    `导出备份（消息 ${backup.message_publications.length} 条、提醒 ${backup.reminders.length} 条）`);
+    `导出备份（消息 ${backup.message_publications.length} 条、提醒 ${backup.reminders.length} 条）`
+    + (oversized ? '；警告：超过恢复上限，恢复时可能被拒绝' : ''));
   const stamp = formatBeijingDateTime(now).replace(/[-: ]/g, '');
-  return new Response(JSON.stringify(backup, null, 2), {
+  return new Response(serialized, {
     status: 200,
     headers: {
       ...headers,
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Disposition': `attachment; filename="ipad-clock-backup-${stamp.slice(0, 8)}-${stamp.slice(8)}.json"`,
+      ...(oversized
+        ? { 'X-Backup-Warning': 'backup exceeds restore limits (5MB or 10000 rows per table); restore may be rejected' }
+        : {}),
     },
   });
 }
@@ -2013,6 +2096,12 @@ function validateBackup(body) {
     } catch (error) {
       backupFail(`reminders 内容不合法（${error.message}）`);
     }
+    if (presetKey) {
+      const preset = REMINDER_PRESETS.find((item) => item.key === presetKey);
+      if (!presetFieldsMatch(preset, fields)) {
+        backupFail('reminders 预置日期规则与预置定义不一致');
+      }
+    }
     return {
       id: row.id, ...fields, preset_key: presetKey,
       created_at: checkEpoch(row.created_at, 'reminders.created_at'),
@@ -2146,8 +2235,9 @@ async function restoreBackup(request, env, now) {
   return json({ ok: true, counts }, 200, headers);
 }
 
-// 日志分页：倒序（created_at、id），cursor 同消息列表编码。
-// 家庭规模应用层过滤分页；日志量大到影响性能时再下推 SQL。
+// 日志分页下推 SQL：倒序（created_at、id），cursor 用行值比较
+// (created_at, id) < (?, ?)，多取一条判断有无下一页。不再整表
+// 读进内存——登录失败刷日志时日志页仍可用。
 async function listLogs(request, env, now, params, url) {
   const { headers } = await requireAdmin(request, env, now);
   const type = url.searchParams.get('type');
@@ -2163,27 +2253,32 @@ async function listLogs(request, env, now, params, url) {
   }
   const cursorRaw = url.searchParams.get('cursor');
   const cursor = cursorRaw ? decodeCursor(cursorRaw) : null;
-
-  const rows = type
-    ? await env.DB.prepare(
-      'SELECT * FROM audit_logs WHERE type = ? ORDER BY created_at DESC',
-    ).bind(type).all()
-    : await env.DB.prepare(
-      'SELECT * FROM audit_logs ORDER BY created_at DESC',
-    ).all();
-  let items = [...rows.results].sort(
-    (a, b) => b.created_at - a.created_at || b.id - a.id,
-  );
-  if (cursor) {
-    items = items.filter((row) => row.created_at < cursor.createdAt
-      || (row.created_at === cursor.createdAt && Number(row.id) < Number(cursor.id)));
+  if (cursor && !Number.isInteger(cursor.id)) {
+    fail(400, 'invalid_cursor', 'cursor 不合法');
   }
-  const page = items.slice(0, limit);
+
+  const conditions = [];
+  const bindings = [];
+  if (type) {
+    conditions.push('type = ?');
+    bindings.push(type);
+  }
+  if (cursor) {
+    conditions.push('(created_at, id) < (?, ?)');
+    bindings.push(cursor.createdAt, cursor.id);
+  }
+  const where = conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '';
+  const rows = await env.DB.prepare(
+    `SELECT * FROM audit_logs${where} ORDER BY created_at DESC, id DESC LIMIT ?`,
+  ).bind(...bindings, limit + 1).all();
+  const page = rows.results.slice(0, limit);
   return json({
     logs: page.map((row) => ({
       id: row.id, created_at: row.created_at, type: row.type, detail: row.detail,
     })),
-    next_cursor: items.length > limit ? encodeCursor(page[page.length - 1]) : null,
+    next_cursor: rows.results.length > limit
+      ? encodeCursor(page[page.length - 1])
+      : null,
   }, 200, headers);
 }
 
