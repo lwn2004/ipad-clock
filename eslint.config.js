@@ -1,6 +1,8 @@
 import antfu from '@antfu/eslint-config'
 
 export default antfu({
+  // server/ 是独立的 Worker 代码（自带测试），不走时钟前端的 lint 规则
+  ignores: ['server/**'],
   formatters: true,
   vue: true,
 
