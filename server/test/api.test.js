@@ -736,13 +736,17 @@ describe('weather (m5)', () => {
   }
 
   // 假上游：按 URL 分发，记录调用；fail* 开关模拟上游故障。
-  function fakeUpstream({ failForecast = false, failAir = false, failGeo = false, temp = 28.4 } = {}) {
+  function fakeUpstream({ failForecast = false, failAir = false, failGeo = false, geoEmptyUnlessShi = false, temp = 28.4 } = {}) {
     const calls = [];
     const impl = async (url) => {
       calls.push(String(url));
       const respond = (ok, data) => ({ ok, status: ok ? 200 : 503, json: async () => data });
       if (String(url).includes('geocoding-api')) {
         if (failGeo) return respond(false, {});
+        // 模拟 GeoNames 别名缺失：如「汕头」无结果、补「市」才有
+        if (geoEmptyUnlessShi && !decodeURIComponent(String(url)).includes('市')) {
+          return respond(true, {});
+        }
         return respond(true, {
           results: [
             { name: '深圳', admin1: '广东', country: '中国', latitude: 22.5455, longitude: 114.0683, population: 123 },
@@ -815,6 +819,14 @@ describe('weather (m5)', () => {
     }]);
     assert.match(env.WEATHER_FETCH.calls[0], /geocoding-api\.open-meteo\.com/);
     assert.match(env.WEATHER_FETCH.calls[0], /language=zh/);
+
+    // 原词无结果时自动补「市」重试
+    env.WEATHER_FETCH = fakeUpstream({ geoEmptyUnlessShi: true });
+    const retried = await call('GET', '/api/admin/cities?q=汕头', { cookie });
+    assert.equal(retried.status, 200);
+    assert.equal(retried.data.length, 1);
+    assert.equal(env.WEATHER_FETCH.calls.length, 2);
+    assert.match(decodeURIComponent(env.WEATHER_FETCH.calls[1]), /name=汕头市/);
 
     env.WEATHER_FETCH = fakeUpstream({ failGeo: true });
     const bad = await call('GET', '/api/admin/cities?q=深圳', { cookie });
