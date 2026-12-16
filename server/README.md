@@ -138,6 +138,7 @@ npx wrangler secret put SETUP_TOKEN
 - `font_size`：`s`/`m`/`l`/`xl`，默认 `m`；`align`：`left`/`center`/`right`，默认 `center`；`bold` 布尔。
 - `color` 只能取预设色板：`#ffffff` `#ffd60a` `#ff9f0a` `#ff453a` `#30d158` `#64d2ff` `#ff6482`，默认白色。
 - `publish_at`（epoch 毫秒）不传=立即发布；传了必须是未来时间（过去直接 400，防后台时钟偏差误发）。
+  编辑预约中消息时 `publish_at: null` 表示改成立即发布（过期时间须仍晚于现在）；显示中消息传 null 返回 400。
 - 过期二选一：`expires_at`（须晚于发布时间）或 `duration_minutes`（1–43200）；都不传=永不过期。
   编辑时 `expires_at: null` 清除过期。
 - 派生状态：`scheduled` 预约中 / `active` 显示中未读 / `read` 已读 / `expired` 已过期 / `cancelled` 已取消，

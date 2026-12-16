@@ -566,6 +566,51 @@ describe('messages (m2)', () => {
     })).status, 409);
   });
 
+  test('patch scheduled with publish_at null publishes immediately', async () => {
+    const cookie = await bootstrapAndLogin();
+    const token = await pairDevice(cookie);
+    const created = await createMsg(cookie, {
+      title: '预约改立即', publish_at: Date.now() + 3600000,
+      expires_at: Date.now() + 7200000,
+    });
+    const id = created.data.publication.id;
+    assert.equal(created.data.publication.status, 'scheduled');
+    assert.equal((await stateOf(token)).data.messages.length, 0);
+
+    const patched = await call('PATCH', `/api/admin/messages/${id}`, {
+      cookie, headers: csrf, body: { publish_at: null },
+    });
+    assert.equal(patched.status, 200);
+    assert.equal(patched.data.publication.status, 'active');
+    assert.ok(Math.abs(patched.data.publication.publish_at - Date.now()) < 5000);
+    // 原过期时间保留且仍晚于新的发布时间
+    assert.equal(patched.data.publication.expires_at, created.data.publication.expires_at);
+    const state = await stateOf(token);
+    assert.equal(state.data.messages.length, 1);
+    assert.equal(state.data.messages[0].publication_id, id);
+
+    // 显示中消息再传 publish_at: null 不再允许（发布时间不可改）
+    assert.equal((await call('PATCH', `/api/admin/messages/${id}`, {
+      cookie, headers: csrf, body: { publish_at: null },
+    })).status, 400);
+
+    // 改成立即时若过期时间已不晚于现在，拒绝且保持预约
+    const bad = await createMsg(cookie, {
+      title: '过期太早', publish_at: Date.now() + 3600000,
+      expires_at: Date.now() + 7200000,
+    });
+    const badId = bad.data.publication.id;
+    assert.equal((await call('PATCH', `/api/admin/messages/${badId}`, {
+      cookie, headers: csrf,
+      body: { publish_at: null, expires_at: Date.now() - 1000 },
+    })).status, 400);
+    const still = await call('GET', `/api/admin/messages/${badId}`, { cookie });
+    assert.equal(still.data.publication.status, 'scheduled');
+
+    // 创建时 publish_at: null 不合法（立即发布请不传）
+    assert.equal((await createMsg(cookie, { title: 'x', publish_at: null })).status, 400);
+  });
+
   test('list filters by derived status and paginates with cursor', async () => {
     const cookie = await bootstrapAndLogin();
     const token = await pairDevice(cookie);

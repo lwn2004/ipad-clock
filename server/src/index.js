@@ -641,11 +641,18 @@ function parseEpochMs(value, field) {
 // 立即发布请不传。过期二选一：expires_at（须晚于 publish_at）或
 // duration_minutes（正整数，上限 30 天）；都不传=永不过期。
 // allowClear=true（编辑时）允许 expires_at: null 清除过期。
-function parseSchedule(body, now, { basePublishAt = null, baseExpiresAt = undefined, allowClear = false } = {}) {
+// allowImmediate=true（编辑预约中消息时）允许 publish_at: null 表示
+// 改成立即发布（publish_at=now）；过期校验照常，expires_at 须晚于 now。
+function parseSchedule(body, now, { basePublishAt = null, baseExpiresAt = undefined, allowClear = false, allowImmediate = false } = {}) {
   let publishAt;
   if ('publish_at' in body && body.publish_at !== undefined) {
-    publishAt = parseEpochMs(body.publish_at, 'publish_at');
-    if (publishAt <= now) fail(400, 'invalid_field', 'publish_at 必须是未来时间，立即发布请不传');
+    if (body.publish_at === null) {
+      if (!allowImmediate) fail(400, 'invalid_field', 'publish_at 不合法');
+      publishAt = now;
+    } else {
+      publishAt = parseEpochMs(body.publish_at, 'publish_at');
+      if (publishAt <= now) fail(400, 'invalid_field', 'publish_at 必须是未来时间，立即发布请不传');
+    }
   } else if (basePublishAt !== null) {
     publishAt = basePublishAt;
   } else {
@@ -785,6 +792,9 @@ async function patchMessage(request, env, now, params) {
     basePublishAt: row.publish_at,
     baseExpiresAt: row.expires_at,
     allowClear: true,
+    // 只有预约中消息能用 publish_at: null 改成立即发布；
+    // 显示中消息的发布时间不可改（传 null 直接 400，不静默忽略）。
+    allowImmediate: status === 'scheduled',
   });
 
   // updated_at 单调递增，保证同毫秒编辑也让状态签名变化。

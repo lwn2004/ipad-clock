@@ -26,6 +26,9 @@ function go(name) {
 function syncRouteFromHash() {
   const name = location.hash.replace(/^#\//, '') || 'home'
   route.value = ['home', 'messages', 'devices', 'settings', 'login', 'setup'].includes(name) ? name : 'home'
+  // 刷新/后退/前进都走 hashchange，这里统一触发数据加载，
+  // 否则页面恢复了但列表是空的。未登录时 loadRouteData 内部会挡住。
+  loadRouteData(route.value)
 }
 
 setUnauthorizedHandler(() => {
@@ -47,7 +50,8 @@ onMounted(async () => {
     user.value = me.username
     if (route.value === 'login' || route.value === 'setup')
       go('home')
-    loadHome()
+    // 首次进入按当前路由加载（刷新停在 #/messages 就加载消息列表）
+    loadRouteData(route.value)
   }
   catch {
     if (initialized.value)
@@ -110,7 +114,7 @@ async function submitLogin() {
     user.value = result.username
     loginForm.password = ''
     go('home')
-    loadHome()
+    loadRouteData('home')
   }
   catch (error) {
     loginError.value = error.message
@@ -289,15 +293,21 @@ function openRepublish(pub) {
   formVisible.value = true
 }
 
+const editingActive = computed(() => formMode.value === 'edit' && form.originalStatus === 'active')
 const previewFontSize = computed(() => FONT_SIZES.find(f => f.key === form.font_size)?.preview || 28)
 const titleCount = computed(() => [...form.title].length)
 const bodyCount = computed(() => [...form.body].length)
 
 function buildSchedulePayload() {
   const payload = {}
-  // 编辑显示中消息时发布时间已过，不能再传 publish_at（服务端拒绝过去时间）
-  const keepPublish = formMode.value === 'edit' && form.originalStatus === 'active'
-  if (!keepPublish && form.publishMode === 'scheduled') {
+  if (editingActive.value) {
+    // 已发布，发布时间不可改，表单里也不再显示发布方式选择，不传 publish_at
+  }
+  else if (formMode.value === 'edit' && form.originalStatus === 'scheduled' && form.publishMode === 'now') {
+    // 预约改立即：publish_at: null 是服务端约定（改成立即发布）
+    payload.publish_at = null
+  }
+  else if (form.publishMode === 'scheduled') {
     const epoch = beijingLocalToEpoch(form.publishLocal)
     if (epoch === null)
       throw new Error('发布时间不合法')
@@ -309,7 +319,14 @@ function buildSchedulePayload() {
     const minutes = Number(form.durationMinutes)
     if (!Number.isInteger(minutes) || minutes < 1 || minutes > 43200)
       throw new Error('有效时长需为 1–43200 分钟的整数')
-    payload.duration_minutes = minutes
+    if (editingActive.value) {
+      // 显示中消息的 duration_minutes 按原发布时间起算，可能保存即过期；
+      // 改传 expires_at 从现在起算。新建/预约仍按 publish_at 起算。
+      payload.expires_at = Date.now() + minutes * 60 * 1000
+    }
+    else {
+      payload.duration_minutes = minutes
+    }
   }
   else if (form.expireMode === 'at') {
     const epoch = beijingLocalToEpoch(form.expireLocal)
@@ -476,17 +493,22 @@ async function toggleDevice(device) {
 // ---------- 设置 ----------
 const cityName = ref('')
 const cityBusy = ref(false)
+const settingsLoading = ref(false)
 const passwordForm = reactive({ current: '', next: '', confirm: '' })
 const passwordError = ref('')
 const passwordBusy = ref(false)
 
 async function loadSettings() {
+  settingsLoading.value = true
   try {
     const result = await api('/api/admin/settings')
     cityName.value = result.city_name
   }
   catch (error) {
     showToast(error.message)
+  }
+  finally {
+    settingsLoading.value = false
   }
 }
 
@@ -537,16 +559,25 @@ async function submitPassword() {
   }
 }
 
+// 路由数据加载统一入口：navigate、hashchange（刷新/后退）、首次进入、
+// 登录后都走这里。未初始化/未登录不加载受保护数据；同一页已有加载
+// 在进行时跳过，避免 navigate 改 hash 触发 hashchange 造成重复请求。
+function loadRouteData(name) {
+  if (!initialized.value || !user.value)
+    return
+  if (name === 'home' && !home.loading)
+    loadHome()
+  else if (name === 'messages' && !msgLoading.value)
+    loadMessages(true)
+  else if (name === 'devices' && !devicesLoading.value)
+    loadDevices()
+  else if (name === 'settings' && !settingsLoading.value)
+    loadSettings()
+}
+
 function navigate(name) {
   go(name)
-  if (name === 'home')
-    loadHome()
-  if (name === 'messages')
-    loadMessages(true)
-  if (name === 'devices')
-    loadDevices()
-  if (name === 'settings')
-    loadSettings()
+  loadRouteData(name)
 }
 </script>
 
@@ -710,15 +741,18 @@ function navigate(name) {
 
           <div class="field">
             <span class="field-label">发布</span>
-            <div class="segmented">
-              <button :class="{ active: form.publishMode === 'now' }" @click="form.publishMode = 'now'">立即</button>
-              <button :class="{ active: form.publishMode === 'scheduled' }" @click="form.publishMode = 'scheduled'">预约</button>
-            </div>
-            <input
-              v-if="form.publishMode === 'scheduled'"
-              v-model="form.publishLocal" type="datetime-local"
-            >
-            <p class="muted small">时间按北京时间理解。</p>
+            <p v-if="editingActive" class="muted small">已发布，不能改发布时间。</p>
+            <template v-else>
+              <div class="segmented">
+                <button :class="{ active: form.publishMode === 'now' }" @click="form.publishMode = 'now'">立即</button>
+                <button :class="{ active: form.publishMode === 'scheduled' }" @click="form.publishMode = 'scheduled'">预约</button>
+              </div>
+              <input
+                v-if="form.publishMode === 'scheduled'"
+                v-model="form.publishLocal" type="datetime-local"
+              >
+              <p class="muted small">时间按北京时间理解。</p>
+            </template>
           </div>
           <div class="field">
             <span class="field-label">过期</span>
@@ -728,10 +762,13 @@ function navigate(name) {
               <button :class="{ active: form.expireMode === 'at' }" @click="form.expireMode = 'at'">具体时间</button>
             </div>
             <label v-if="form.expireMode === 'duration'" class="inline-label">
-              发布后
+              {{ editingActive ? '从现在起' : '发布后' }}
               <input v-model.number="form.durationMinutes" type="number" min="1" max="43200" class="short-input">
               分钟过期
             </label>
+            <p v-if="editingActive && form.expireMode === 'duration'" class="muted small">
+              显示中消息的时长从现在起算，不按原发布时间。
+            </p>
             <input
               v-if="form.expireMode === 'at'"
               v-model="form.expireLocal" type="datetime-local"
