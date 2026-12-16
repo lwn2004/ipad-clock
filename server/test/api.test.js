@@ -279,3 +279,42 @@ describe('CORS for device API', () => {
     assert.equal(evil.headers.get('Access-Control-Allow-Origin'), null);
   });
 });
+
+describe('m1 review fixes', () => {
+  test('bootstrap locks after 10 bad setup tokens from same IP', async () => {
+    for (let i = 0; i < 10; i += 1) {
+      const res = await call('POST', '/api/admin/bootstrap', {
+        body: { password: PASSWORD },
+        headers: { 'X-Setup-Token': 'wrong-token', 'CF-Connecting-IP': '203.0.113.9' },
+      });
+      assert.equal(res.status, 403);
+    }
+    const locked = await call('POST', '/api/admin/bootstrap', {
+      body: { password: PASSWORD },
+      headers: { 'X-Setup-Token': SETUP_TOKEN, 'CF-Connecting-IP': '203.0.113.9' },
+    });
+    assert.equal(locked.status, 429);
+    // 换 IP 不受影响
+    const other = await call('POST', '/api/admin/bootstrap', {
+      body: { password: PASSWORD },
+      headers: { 'X-Setup-Token': SETUP_TOKEN, 'CF-Connecting-IP': '203.0.113.10' },
+    });
+    assert.equal(other.status, 201);
+  });
+
+  test('claim extends pairing expiry', async () => {
+    const cookie = await bootstrapAndLogin();
+    const pairing = await call('POST', '/api/device/pairings', { body: {} });
+    assert.equal(pairing.status, 201);
+    const before = Date.now();
+    const claim = await call('POST', '/api/admin/devices/claim', {
+      body: { code: pairing.data.code, device_name: '客厅 iPad' },
+      headers: { 'X-Requested-With': 'fetch' },
+      cookie,
+    });
+    assert.equal(claim.status, 200);
+    const row = env.DB.tables.device_pairings[0];
+    assert.ok(row.expires_at >= before + 10 * 60 * 1000 - 1000);
+    assert.ok(row.claimed_at >= before);
+  });
+});

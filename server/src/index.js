@@ -19,7 +19,10 @@ const LOGIN_MAX_FAILURES = 5;
 const PAIRING_RATE_WINDOW_MS = 10 * 60 * 1000;
 const PAIRING_MAX_PER_WINDOW = 10;
 const CLAIM_MAX_FAILURES = 10;
-const ONLINE_THRESHOLD_MS = 30 * 1000;
+const ONLINE_THRESHOLD_MS = 60 * 1000;
+const LAST_SEEN_WRITE_INTERVAL_MS = 30 * 1000;
+const BOOTSTRAP_MAX_FAILURES = 10;
+const BOOTSTRAP_LOCK_WINDOW_MS = 10 * 60 * 1000;
 const MAX_BODY_BYTES = 16 * 1024;
 const DEFAULT_ALLOWED_ORIGIN = 'https://lwn2004.github.io';
 
@@ -166,6 +169,14 @@ async function bootstrap(request, env, now) {
   const existing = await env.DB.prepare('SELECT id FROM admin_users LIMIT 1').first();
   if (existing) fail(409, 'already_bootstrapped', '管理员已存在');
   if (!env.SETUP_TOKEN) fail(503, 'setup_not_configured', '未设置 SETUP_TOKEN');
+  // 限流：部署后到创建管理员之前，防 SETUP_TOKEN 被在线猜测。
+  // 复用 login_attempts（kind='bootstrap'），同 IP 10 分钟内失败 10 次锁定。
+  const recentFailures = await env.DB.prepare(
+    'SELECT created_at FROM login_attempts WHERE kind = ? AND ip = ? AND success = 0 AND created_at > ?',
+  ).bind('bootstrap', clientIp(request), now - BOOTSTRAP_LOCK_WINDOW_MS).all();
+  if (recentFailures.results.length >= BOOTSTRAP_MAX_FAILURES) {
+    fail(429, 'rate_limited', '初始化尝试过于频繁，请 10 分钟后再试');
+  }
   const provided = request.headers.get('X-Setup-Token') || '';
   // 先哈希再恒定时间比较，避免长度与前缀时序泄露。
   const [providedHash, expectedHash] = await Promise.all([
@@ -173,6 +184,7 @@ async function bootstrap(request, env, now) {
     sha256Base64Url(env.SETUP_TOKEN),
   ]);
   if (!timingSafeEqual(providedHash, expectedHash)) {
+    await recordAttempt(env, 'bootstrap', request, 'admin', false, now);
     fail(403, 'invalid_setup_token', '初始化令牌不正确');
   }
   const body = await parseJsonBody(request);
@@ -418,9 +430,10 @@ async function claimPairing(request, env, now) {
     await reject(409, 'pairing_not_pending', '配对码已被使用');
   }
   // 只绑定设备名并标记 claimed；令牌等设备领取时生成（见 pairingStatus）。
+  // 认领时顺延有效期：给设备留足领取窗口，不按申请时刻过期。
   const updated = await env.DB.prepare(
-    "UPDATE device_pairings SET status = 'claimed', device_name = ?, claimed_at = ? WHERE id = ? AND status = 'pending'",
-  ).bind(deviceName, now, pairing.id).run();
+    "UPDATE device_pairings SET status = 'claimed', device_name = ?, claimed_at = ?, expires_at = ? WHERE id = ? AND status = 'pending'",
+  ).bind(deviceName, now, now + PAIRING_TTL_MS, pairing.id).run();
   if (!updated.meta || updated.meta.changes !== 1) {
     await reject(409, 'pairing_not_pending', '配对码已被使用');
   }
@@ -483,8 +496,12 @@ async function deviceState(request, env, now) {
   if (!device) fail(401, 'unauthorized', '设备令牌不正确');
   if (device.status === 'disabled') fail(403, 'device_disabled', '设备已被禁用');
 
-  await env.DB.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ?')
-    .bind(now, device.id).run();
+  // 心跳节流：30 秒内只写一次 last_seen_at，避免 5 秒轮询天天写库；
+  // 在线判定阈值 60 秒与之匹配。
+  if (!device.last_seen_at || now - device.last_seen_at >= LAST_SEEN_WRITE_INTERVAL_MS) {
+    await env.DB.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ?')
+      .bind(now, device.id).run();
+  }
 
   let cityName = '广州';
   const citySetting = await env.DB.prepare(
