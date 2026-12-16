@@ -962,7 +962,7 @@ function navigate(name) {
             </template>
           </p>
           <label>搜索城市
-            <input v-model="cityQuery" placeholder="如：深圳" @keyup.enter="searchCities">
+            <input v-model="cityQuery" type="search" name="city-search" autocomplete="off" placeholder="如：深圳 / Shantou（搜不到试试拼音）" @keyup.enter="searchCities">
           </label>
           <button class="primary" :disabled="citySearching || cityBusy" @click="searchCities">
             {{ citySearching ? '搜索中…' : '搜索' }}

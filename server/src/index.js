@@ -407,16 +407,24 @@ async function searchCities(request, env, now, params, url) {
   if (!query || [...query].length > 50) {
     fail(400, 'invalid_field', 'q 不能为空且不能超过 50 字');
   }
-  const upstream = 'https://geocoding-api.open-meteo.com/v1/search'
-    + `?name=${encodeURIComponent(query)}&count=10&language=zh&format=json`;
-  let data;
-  try {
-    data = await fetchUpstreamJson(env, null, upstream);
-  } catch (error) {
-    console.error('geocoding upstream failed:', error.message);
-    fail(502, 'upstream_error', '城市搜索服务暂时不可用，请稍后再试');
+  // GeoNames 中文别名不全：如「汕头」无结果、「汕头市」才有。原词无结果时
+  // 自动补「市」重试一次（已带市/县/区后缀的不补）。
+  const variants = [query];
+  if (!/[市县区]$/.test(query)) variants.push(`${query}市`);
+  let results = [];
+  for (const variant of variants) {
+    const upstream = 'https://geocoding-api.open-meteo.com/v1/search'
+      + `?name=${encodeURIComponent(variant)}&count=10&language=zh&format=json`;
+    let data;
+    try {
+      data = await fetchUpstreamJson(env, null, upstream);
+    } catch (error) {
+      console.error('geocoding upstream failed:', error.message);
+      fail(502, 'upstream_error', '城市搜索服务暂时不可用，请稍后再试');
+    }
+    results = Array.isArray(data && data.results) ? data.results : [];
+    if (results.length) break;
   }
-  const results = Array.isArray(data && data.results) ? data.results : [];
   const cities = results
     .filter((item) => item && typeof item.name === 'string' && item.name
       && isValidLatitude(item.latitude) && isValidLongitude(item.longitude))
