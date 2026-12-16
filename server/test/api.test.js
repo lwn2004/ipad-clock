@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { beforeEach, describe, test } from 'node:test';
 
 import { hashPassword, randomPairingCode, timingSafeEqual, verifyPassword } from '../src/crypto.js';
-import { handleRequest } from '../src/index.js';
+import { handleRequest, refreshWeather, scheduled } from '../src/index.js';
 import { FakeD1 } from './fake-d1.js';
 
 const BASE = 'https://clock.linwn.net';
@@ -716,5 +716,227 @@ describe('admin ui support (m4)', () => {
     const api404 = await call('GET', '/api/nope');
     assert.equal(api404.status, 404);
     assert.equal(api404.data.error.code, 'not_found');
+  });
+});
+
+describe('weather (m5)', () => {
+  const csrf = { 'X-Requested-With': 'fetch' };
+
+  function forecastPayload(temp = 28.4) {
+    return {
+      current: {
+        temperature_2m: temp, relative_humidity_2m: 71,
+        apparent_temperature: 31.2, is_day: 1, weather_code: 2, uv_index: 5.6,
+      },
+      daily: {
+        temperature_2m_max: [30.1], temperature_2m_min: [24.3],
+        precipitation_probability_max: [40],
+      },
+    };
+  }
+
+  // 假上游：按 URL 分发，记录调用；fail* 开关模拟上游故障。
+  function fakeUpstream({ failForecast = false, failAir = false, failGeo = false, temp = 28.4 } = {}) {
+    const calls = [];
+    const impl = async (url) => {
+      calls.push(String(url));
+      const respond = (ok, data) => ({ ok, status: ok ? 200 : 503, json: async () => data });
+      if (String(url).includes('geocoding-api')) {
+        if (failGeo) return respond(false, {});
+        return respond(true, {
+          results: [
+            { name: '深圳', admin1: '广东', country: '中国', latitude: 22.5455, longitude: 114.0683, population: 123 },
+            { name: '坏数据', latitude: 'x', longitude: 1 },
+          ],
+        });
+      }
+      if (String(url).includes('air-quality')) {
+        if (failAir) throw new Error('air upstream down');
+        return respond(true, { current: { us_aqi: 87 } });
+      }
+      if (failForecast) return respond(false, {});
+      return respond(true, forecastPayload(temp));
+    };
+    impl.calls = calls;
+    return impl;
+  }
+
+  async function pairDevice(cookie) {
+    const pairing = await call('POST', '/api/device/pairings', { body: {} });
+    await call('POST', '/api/admin/devices/claim', {
+      cookie, headers: csrf,
+      body: { code: pairing.data.code, device_name: '客厅 iPad' },
+    });
+    const claimed = await call('GET', `/api/device/pairings/${pairing.data.pairing_id}`, {
+      headers: { 'X-Provisional-Secret': pairing.data.provisional_secret },
+    });
+    return claimed.data.device_token;
+  }
+
+  test('settings default Guangzhou trio, write/read lat-lon with validation', async () => {
+    const cookie = await bootstrapAndLogin();
+    const initial = await call('GET', '/api/admin/settings', { cookie });
+    assert.deepEqual(initial.data, { city_name: '广州', latitude: 23.1291, longitude: 113.2644 });
+
+    const put = await call('PUT', '/api/admin/settings', {
+      cookie, headers: csrf,
+      body: { city_name: '深圳', latitude: 22.5455, longitude: 114.0683 },
+    });
+    assert.equal(put.status, 200);
+    assert.deepEqual(put.data, { city_name: '深圳', latitude: 22.5455, longitude: 114.0683 });
+    const reread = await call('GET', '/api/admin/settings', { cookie });
+    assert.deepEqual(reread.data, put.data);
+
+    for (const bad of [
+      { latitude: 91 }, { latitude: -90.1 }, { longitude: 181 },
+      { latitude: '22.5' }, { longitude: null }, {},
+    ]) {
+      const res = await call('PUT', '/api/admin/settings', { cookie, headers: csrf, body: bad });
+      assert.equal(res.status, 400, JSON.stringify(bad));
+    }
+    // 校验失败不改已存设置
+    const after = await call('GET', '/api/admin/settings', { cookie });
+    assert.deepEqual(after.data, put.data);
+  });
+
+  test('cities proxy: auth, param validation, field filtering, upstream 502', async () => {
+    assert.equal((await call('GET', '/api/admin/cities?q=深圳')).status, 401);
+    const cookie = await bootstrapAndLogin();
+    assert.equal((await call('GET', '/api/admin/cities', { cookie })).status, 400);
+    assert.equal((await call('GET', '/api/admin/cities?q=%20', { cookie })).status, 400);
+    assert.equal((await call('GET', `/api/admin/cities?q=${'城'.repeat(51)}`, { cookie })).status, 400);
+
+    env.WEATHER_FETCH = fakeUpstream();
+    const ok = await call('GET', '/api/admin/cities?q=深圳', { cookie });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(ok.data, [{
+      name: '深圳', admin1: '广东', country: '中国',
+      latitude: 22.5455, longitude: 114.0683,
+    }]);
+    assert.match(env.WEATHER_FETCH.calls[0], /geocoding-api\.open-meteo\.com/);
+    assert.match(env.WEATHER_FETCH.calls[0], /language=zh/);
+
+    env.WEATHER_FETCH = fakeUpstream({ failGeo: true });
+    const bad = await call('GET', '/api/admin/cities?q=深圳', { cookie });
+    assert.equal(bad.status, 502);
+    assert.equal(bad.data.error.code, 'upstream_error');
+  });
+
+  test('refresh stores normalized cache; get weather; state carries weather and signature follows fetched_at', async () => {
+    const cookie = await bootstrapAndLogin();
+    const token = await pairDevice(cookie);
+
+    const empty = await call('GET', '/api/admin/weather', { cookie });
+    assert.equal(empty.status, 200);
+    assert.equal(empty.data.weather, null);
+
+    const before = await call('GET', '/api/device/state', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(before.data.weather, null);
+    assert.deepEqual(before.data.settings, { city_name: '广州', latitude: 23.1291, longitude: 113.2644 });
+
+    env.WEATHER_FETCH = fakeUpstream();
+    // 无 CSRF 头拒绝
+    assert.equal((await call('POST', '/api/admin/weather/refresh', { cookie })).status, 403);
+    const refreshed = await call('POST', '/api/admin/weather/refresh', { cookie, headers: csrf });
+    assert.equal(refreshed.status, 200);
+    assert.equal(refreshed.data.refreshed, true);
+    assert.equal(refreshed.data.weather.city_name, '广州');
+    assert.equal(refreshed.data.weather.temperature, 28.4);
+    assert.equal(refreshed.data.weather.weather_code, 2);
+    assert.equal(refreshed.data.weather.humidity, 71);
+    assert.equal(refreshed.data.weather.temp_max, 30.1);
+    assert.equal(refreshed.data.weather.precipitation_probability, 40);
+    assert.equal(refreshed.data.weather.us_aqi, 87);
+    assert.ok(refreshed.data.weather.fetched_at > 0);
+    // 上游参数口径
+    assert.match(env.WEATHER_FETCH.calls[0], /api\.open-meteo\.com\/v1\/forecast/);
+    assert.match(env.WEATHER_FETCH.calls[0], /timezone=Asia%2FShanghai/);
+    assert.match(env.WEATHER_FETCH.calls[1], /air-quality-api\.open-meteo\.com/);
+    assert.match(env.WEATHER_FETCH.calls[1], /current=us_aqi/);
+
+    const after = await call('GET', '/api/device/state', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(after.data.weather.temperature, 28.4);
+    assert.notEqual(after.data.signature, before.data.signature);
+    const unchanged = await call(
+      'GET', `/api/device/state?since=${encodeURIComponent(after.data.signature)}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    assert.equal(unchanged.data.changed, false);
+
+    // fetched_at 变化（模拟下一小时 cron）→ 签名变化
+    await refreshWeather(env, Date.now() + 60 * 60 * 1000, fakeUpstream({ temp: 29 }));
+    const next = await call(
+      'GET', `/api/device/state?since=${encodeURIComponent(after.data.signature)}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    assert.equal(next.data.changed, true);
+    assert.equal(next.data.weather.temperature, 29);
+  });
+
+  test('manual refresh rate limited within 5 minutes, bypassed after city change', async () => {
+    const cookie = await bootstrapAndLogin();
+    env.WEATHER_FETCH = fakeUpstream();
+    const first = await call('POST', '/api/admin/weather/refresh', { cookie, headers: csrf });
+    assert.equal(first.data.refreshed, true);
+    const callsAfterFirst = env.WEATHER_FETCH.calls.length;
+
+    const second = await call('POST', '/api/admin/weather/refresh', { cookie, headers: csrf });
+    assert.equal(second.status, 200);
+    assert.equal(second.data.refreshed, false);
+    assert.equal(second.data.reason, 'rate_limited');
+    assert.equal(second.data.weather.temperature, 28.4);
+    assert.equal(env.WEATHER_FETCH.calls.length, callsAfterFirst);
+
+    // 换城市后缓存坐标不一致，不受限流，立即抓新城市
+    await call('PUT', '/api/admin/settings', {
+      cookie, headers: csrf,
+      body: { city_name: '深圳', latitude: 22.5455, longitude: 114.0683 },
+    });
+    const third = await call('POST', '/api/admin/weather/refresh', { cookie, headers: csrf });
+    assert.equal(third.data.refreshed, true);
+    assert.equal(third.data.weather.city_name, '深圳');
+    assert.ok(env.WEATHER_FETCH.calls.length > callsAfterFirst);
+  });
+
+  test('forecast failure keeps old cache; AQI failure stores weather with null aqi', async () => {
+    const cookie = await bootstrapAndLogin();
+    env.WEATHER_FETCH = fakeUpstream();
+    await call('POST', '/api/admin/weather/refresh', { cookie, headers: csrf });
+
+    // forecast 挂：手动刷新 502，旧缓存保留、status=error
+    // （先把 fetched_at 拨旧绕过限流）
+    env.DB.table('weather_cache')[0].fetched_at = Date.now() - 10 * 60 * 1000;
+    env.WEATHER_FETCH = fakeUpstream({ failForecast: true });
+    const failed = await call('POST', '/api/admin/weather/refresh', { cookie, headers: csrf });
+    assert.equal(failed.status, 502);
+    const kept = await call('GET', '/api/admin/weather', { cookie });
+    assert.equal(kept.data.weather.temperature, 28.4);
+    assert.equal(kept.data.status, 'error');
+    assert.ok(kept.data.error);
+
+    // AQI 挂：新天气照存，us_aqi=null，status 回 ok
+    env.WEATHER_FETCH = fakeUpstream({ failAir: true, temp: 27 });
+    const partial = await call('POST', '/api/admin/weather/refresh', { cookie, headers: csrf });
+    assert.equal(partial.status, 200);
+    assert.equal(partial.data.weather.temperature, 27);
+    assert.equal(partial.data.weather.us_aqi, null);
+    assert.equal(partial.data.status, 'ok');
+  });
+
+  test('scheduled handler refreshes cache and swallows upstream failure', async () => {
+    env.WEATHER_FETCH = fakeUpstream();
+    await scheduled({}, env, {});
+    assert.equal(env.DB.table('weather_cache').length, 1);
+    assert.equal(env.DB.table('weather_cache')[0].status, 'ok');
+
+    env.WEATHER_FETCH = fakeUpstream({ failForecast: true });
+    await scheduled({}, env, {}); // 不抛错
+    const row = env.DB.table('weather_cache')[0];
+    assert.equal(row.status, 'error');
+    assert.match(row.payload_json, /28\.4/);
   });
 });

@@ -20,10 +20,15 @@ migrations_dir = "migrations"
 # 时钟页（GitHub Pages）跨域调用设备接口时允许的 Origin。
 ALLOWED_ORIGIN = "https://lwn2004.github.io"
 
+# 天气定时抓取：每小时第 7 分钟（避开整点上游拥堵），UTC。
+# 通过 API 部署（不用 wrangler）时 triggers 不随脚本上传，
+# 需单独调 schedules 端点设置，见 README「部署注意事项」。
+[triggers]
+crons = ["7 * * * *"]
+
 # 注意：
 # - SETUP_TOKEN 是 secret，用 `npx wrangler secret put SETUP_TOKEN` 设置，
 #   不要写进本文件或仓库。bootstrap 完成后建议删除该 secret。
-# - cron 定时任务（天气更新）M5 再加，一期不配置。
 
 # 后台管理界面静态资源（admin/ Vue 3 构建产物）。
 # 部署前先在 admin/ 执行 npm run build 生成 dist。
