@@ -2,20 +2,76 @@
 import { Droplets, Leaf, PersonStanding, Sun } from 'lucide-vue'
 import { storeToRefs } from 'pinia'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useDeviceSync } from '../hooks/useDeviceSync'
 import { useWeatherStore } from '../stores/weather'
-import { getAqiInfo } from '../utils/weather'
+import { getAqiInfo, mapWmoCode } from '../utils/weather'
 import WeatherSettingsModal from './WeatherSettingsModal.vue'
 
 const weatherStore = useWeatherStore()
 const { weatherData, loading, locationText, weatherInfo, refreshInterval, airQualityData } = storeToRefs(weatherStore)
 
+const sync = useDeviceSync()
+const { paired, weather: serverWeather, settings: serverSettings } = sync
+
 const showSettings = ref(false)
 let weatherTimer
 
-const aqiInfo = computed(() => getAqiInfo(airQualityData.value?.current?.us_aqi))
+function onWeatherClick() {
+  // 已配对锁定本地设置：点天气只看设备信息
+  if (paired.value) sync.showDeviceInfo.value = true
+  else showSettings.value = true
+}
+
+// 统一展示字段：已配对用服务端 state.weather（null 时占位），未配对用直连数据
+const display = computed(() => {
+  if (paired.value) {
+    const w = serverWeather.value
+    const city = (serverSettings.value && serverSettings.value.city_name) || (w && w.city_name) || ''
+    if (!w) {
+      return {
+        info: { text: '天气同步中', icon: mapWmoCode(-1).icon },
+        location: city,
+        precip: null, temp: null, tempMax: null, tempMin: null,
+        humidity: null, apparent: null, aqi: null, uv: null,
+      }
+    }
+    return {
+      info: mapWmoCode(w.weather_code, w.is_day === 1),
+      location: city,
+      precip: w.precipitation_probability,
+      temp: w.temperature,
+      tempMax: w.temp_max,
+      tempMin: w.temp_min,
+      humidity: w.humidity,
+      apparent: w.apparent_temperature,
+      aqi: w.us_aqi,
+      uv: w.uv_index,
+    }
+  }
+  const wd = weatherData.value
+  return {
+    info: weatherInfo.value,
+    location: locationText.value,
+    precip: wd ? wd.hourly.precipitation_probability[wd.current_hour_index] : null,
+    temp: wd ? wd.current.temperature_2m : null,
+    tempMax: wd ? Math.max.apply(null, wd.hourly.temperature_2m) : null,
+    tempMin: wd ? Math.min.apply(null, wd.hourly.temperature_2m) : null,
+    humidity: wd ? wd.current.relative_humidity_2m : null,
+    apparent: wd ? wd.current.apparent_temperature : null,
+    aqi: airQualityData.value && airQualityData.value.current ? airQualityData.value.current.us_aqi : null,
+    uv: wd ? wd.hourly.uv_index[wd.current_hour_index] : null,
+  }
+})
+
+const aqiInfo = computed(() => getAqiInfo(display.value.aqi === null ? undefined : display.value.aqi))
+
+function fmt(value) {
+  return value === null || value === undefined ? '--' : Math.round(value)
+}
 
 function setupTimer() {
   if (weatherTimer) clearInterval(weatherTimer)
+  if (paired.value) return // 已配对不再直连 Open-Meteo
   weatherTimer = window.setInterval(weatherStore.updateWeather, refreshInterval.value * 60 * 1000)
 }
 
@@ -23,8 +79,18 @@ watch(refreshInterval, () => {
   setupTimer()
 })
 
+watch(paired, (isPaired) => {
+  if (isPaired) {
+    if (weatherTimer) clearInterval(weatherTimer)
+  }
+  else {
+    weatherStore.updateWeather()
+    setupTimer()
+  }
+})
+
 onMounted(() => {
-  weatherStore.updateWeather()
+  if (!paired.value) weatherStore.updateWeather()
   setupTimer()
 })
 
@@ -40,21 +106,21 @@ const Math = window.Math
     <div
       id="weather-container"
       class="weather-clickable px-12 flex justify-between w-full transition-opacity duration-700"
-      :class="{ 'opacity-30': loading, 'opacity-100': !loading }"
-      @click="showSettings = true"
+      :class="{ 'opacity-30': !paired && loading, 'opacity-100': paired || !loading }"
+      @click="onWeatherClick"
     >
       <!-- 状态与定位 -->
       <div class="flex items-center justify-center md:justify-start">
         <div id="weather-icon" class="flex-shrink-0">
-          <img :src="weatherInfo.icon" :alt="weatherInfo.text" class="w-full h-full object-contain" draggable="false">
+          <img :src="display.info.icon" :alt="display.info.text" class="w-full h-full object-contain" draggable="false">
         </div>
         <div>
           <div id="weather-text">
-            {{ weatherInfo.text }}
+            {{ display.info.text }}
           </div>
           <div id="location-text" class="text-white/80 uppercase tracking-widest whitespace-nowrap">
-            {{ locationText }}
-            · 降雨 <span class="precipitation-probability-val text-blue-400 tabular-nums">{{ weatherData ? weatherData.hourly.precipitation_probability[weatherData.current_hour_index] : '--' }}%</span>
+            {{ display.location }}
+            · 降雨 <span class="precipitation-probability-val text-blue-400 tabular-nums">{{ fmt(display.precip) }}%</span>
           </div>
         </div>
       </div>
@@ -63,7 +129,7 @@ const Math = window.Math
       <div class="flex items-center justify-center px-4">
         <div class="temp-val-container flex items-end">
           <div id="temp-val" class="font-extralight">
-            {{ weatherData ? Math.round(weatherData.current.temperature_2m) : '--' }}
+            {{ fmt(display.temp) }}
           </div>
           <div class="temp-unit font-light opacity-70">
             °C
@@ -71,10 +137,10 @@ const Math = window.Math
         </div>
         <div class="flex flex-col items-end justify-between font-medium">
           <span id="temp-max" class="text-red-200">
-            {{ weatherData ? Math.round(Math.max(...weatherData.hourly.temperature_2m)) : '--' }}°
+            {{ fmt(display.tempMax) }}°
           </span>
           <span id="temp-min" class="text-blue-200">
-            {{ weatherData ? Math.round(Math.min(...weatherData.hourly.temperature_2m)) : '--' }}°
+            {{ fmt(display.tempMin) }}°
           </span>
         </div>
       </div>
@@ -85,7 +151,7 @@ const Math = window.Math
           <!-- 湿度 -->
           <div id="humidity-val" class="flex flex-row items-center justify-end">
             <span>
-              {{ weatherData ? weatherData.current.relative_humidity_2m : '--' }}%
+              {{ fmt(display.humidity) }}%
             </span>
             <Droplets class="environment-data-icon text-blue-500/60 flex-shrink-0 ml-1" />
           </div>
@@ -93,7 +159,7 @@ const Math = window.Math
           <!-- 体感温度 -->
           <div id="apparent-temp-val" class="flex flex-row items-center justify-end">
             <span>
-              {{ weatherData ? Math.round(weatherData.current.apparent_temperature) : '--' }}°C
+              {{ fmt(display.apparent) }}°C
             </span>
             <PersonStanding class="environment-data-icon text-orange-500/60 flex-shrink-0 ml-1" />
           </div>
@@ -104,10 +170,10 @@ const Math = window.Math
           <div id="aqi-val" class="flex flex-row items-center justify-end">
             <div class="flex items-start">
               <span>
-                {{ airQualityData?.current?.us_aqi || '--' }}
+                {{ fmt(display.aqi) }}
               </span>
               <span id="aqi-label" class="opacity-60 whitespace-nowrap" :class="aqiInfo.color">
-                {{ aqiInfo?.label || '-' }}
+                {{ aqiInfo?.label || '-' }}<span v-if="paired"> 美标</span>
               </span>
             </div>
             <Leaf class="environment-data-icon text-green-300/60 flex-shrink-0 ml-1" />
@@ -116,7 +182,7 @@ const Math = window.Math
           <!-- 紫外线 -->
           <div id="uv-val" class="flex flex-row items-center justify-end">
             <span>
-              {{ weatherData ? Math.round(weatherData.hourly.uv_index[weatherData.current_hour_index]) : '--' }}
+              {{ fmt(display.uv) }}
             </span>
             <Sun class="environment-data-icon text-purple-500/60 flex-shrink-0 ml-1" />
           </div>

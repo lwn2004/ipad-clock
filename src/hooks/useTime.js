@@ -15,7 +15,20 @@ export function useTime(options = {}) {
   let timer
 
   const update = () => {
-    const d = new Date()
+    // 服务器时间校准：options.offsetMs 为 ref（服务器-本地偏差，null=未校准）；
+    // options.beijing 为 ref，已配对时固定按北京时间显示（与设备时区无关），
+    // 把 epoch 平移到「本地 getter 读出来正好是北京时间」的 Date。
+    const offset = options.offsetMs && typeof options.offsetMs === 'object'
+      ? options.offsetMs.value
+      : options.offsetMs
+    const beijing = options.beijing && typeof options.beijing === 'object'
+      ? options.beijing.value
+      : options.beijing
+    let ts = Date.now() + (typeof offset === 'number' ? offset : 0)
+    if (beijing) {
+      ts += (480 + new Date(ts).getTimezoneOffset()) * 60000
+    }
+    const d = new Date(ts)
     now.value = d
 
     let hours = d.getHours()
@@ -46,7 +59,8 @@ export function useTime(options = {}) {
   onMounted(() => {
     update()
     timer = window.setInterval(update, 1000)
-    lunar.value = getLunarDate(new Date())
+    lunar.value = getLunarDate(now.value)
+    lastUpdateDate.value = now.value.toDateString()
   })
 
   onUnmounted(() => {
