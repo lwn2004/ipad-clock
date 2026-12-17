@@ -413,14 +413,67 @@ const editingActive = computed(() => formMode.value === 'edit' && form.originalS
 const previewFontSize = computed(() => FONT_SIZES.find(f => f.key === form.font_size)?.preview || 28)
 
 // 真实预览：iframe 嵌时钟页预览模式，表单变化 postMessage 同步。
-// iframe 加载完成前显示模拟预览兜底（时钟页不可达时也不空白）。
-const PREVIEW_ORIGIN = 'https://lwn2004.github.io'
+// 时钟页地址不在仓库写死：在「设置」里填写，存浏览器 localStorage。
+// 未填或 iframe 加载完成前显示模拟预览兜底（时钟页不可达时也不空白）。
+const CLOCK_PAGE_URL_KEY = 'ipad-clock:clock-page-url'
+const clockPageUrl = ref('')
+try {
+  clockPageUrl.value = window.localStorage.getItem(CLOCK_PAGE_URL_KEY) || ''
+}
+catch { /* localStorage 不可用则仅本次会话 */ }
+const clockPageInput = ref(clockPageUrl.value)
+const clockPageError = ref('')
+
+const previewOrigin = computed(() => {
+  try {
+    return clockPageUrl.value ? new URL(clockPageUrl.value).origin : ''
+  }
+  catch {
+    return ''
+  }
+})
+const previewSrc = computed(() => {
+  if (!clockPageUrl.value || !previewOrigin.value)
+    return ''
+  const sep = clockPageUrl.value.includes('?') ? '&' : '?'
+  return `${clockPageUrl.value}${sep}preview=1`
+})
+
+function saveClockPageUrl() {
+  const value = clockPageInput.value.trim()
+  clockPageError.value = ''
+  if (value) {
+    let parsed
+    try {
+      parsed = new URL(value)
+    }
+    catch {
+      clockPageError.value = '请输入合法的时钟页地址，如 https://example.github.io/ipad-clock/'
+      return
+    }
+    if (parsed.protocol !== 'https:') {
+      clockPageError.value = '时钟页地址必须是 https'
+      return
+    }
+  }
+  clockPageUrl.value = value
+  previewFrameLoaded.value = false
+  try {
+    if (value)
+      window.localStorage.setItem(CLOCK_PAGE_URL_KEY, value)
+    else
+      window.localStorage.removeItem(CLOCK_PAGE_URL_KEY)
+  }
+  catch { /* 存不下也已在本次会话生效 */ }
+  showToast(value ? '时钟页地址已保存' : '时钟页地址已清除，预览改用模拟图')
+}
+
 const previewFrame = ref(null)
 const previewFrameLoaded = ref(false)
 
 function sendPreview() {
   const frame = previewFrame.value
-  if (!frame || !frame.contentWindow)
+  if (!frame || !frame.contentWindow || !previewOrigin.value)
     return
   frame.contentWindow.postMessage({
     type: 'ipad-clock-preview',
@@ -432,7 +485,7 @@ function sendPreview() {
       align: form.align,
       bold: form.bold,
     },
-  }, PREVIEW_ORIGIN)
+  }, previewOrigin.value)
 }
 
 function onPreviewFrameLoad() {
@@ -1305,13 +1358,17 @@ function navigate(name) {
 
           <!-- 预览：iframe 嵌真实时钟页预览模式，加载完成前模拟预览兜底 -->
           <iframe
+            v-if="previewSrc"
             v-show="previewFrameLoaded"
             ref="previewFrame"
             class="preview-frame"
-            src="https://lwn2004.github.io/ipad-clock/?preview=1"
+            :src="previewSrc"
             title="iPad 预览"
             @load="onPreviewFrameLoad"
           />
+          <p v-if="!previewSrc" class="muted small">
+            未设置时钟页地址，显示模拟预览；在「设置」里填写后可看真实预览。
+          </p>
           <div v-if="!previewFrameLoaded" class="preview">
             <div
               class="preview-message"
@@ -1630,6 +1687,22 @@ function navigate(name) {
             </button>
           </div>
           <p class="muted small">点选搜索结果即保存并立即刷新天气；所有 iPad 共用同一城市。</p>
+        </section>
+        <section class="card form-card">
+          <h3>时钟页地址</h3>
+          <p class="muted small">
+            消息表单的真实预览会嵌入这个地址的时钟页；只存在本浏览器，不进仓库。
+          </p>
+          <label>时钟页 URL
+            <input
+              v-model="clockPageInput" type="url" name="clock-page-url" autocomplete="off"
+              placeholder="https://example.github.io/ipad-clock/"
+            >
+          </label>
+          <p v-if="clockPageError" class="error">{{ clockPageError }}</p>
+          <button class="primary" @click="saveClockPageUrl">
+            保存时钟页地址
+          </button>
         </section>
         <section class="card form-card">
           <h3>备份与恢复</h3>

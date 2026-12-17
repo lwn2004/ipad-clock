@@ -3,22 +3,24 @@ main = "src/index.js"
 compatibility_date = "2026-12-01"
 workers_dev = false
 
-# 自定义域名：部署时 Cloudflare 会为 clock.linwn.net 创建 DNS 记录并签发证书。
-# linwn.net 的 zone 必须在同一个 Cloudflare 账号下。
-routes = [
-  { pattern = "clock.linwn.net", custom_domain = true },
-]
+# 自定义域名：部署时自行配置（仓库不写死个人域名）。把下面注释去掉、
+# 换成自己的域名；该域名的 zone 必须在同一个 Cloudflare 账号下，
+# 部署时 Cloudflare 会创建 DNS 记录并签发证书。
+# routes = [
+#   { pattern = "clock.example.com", custom_domain = true },
+# ]
 
-# D1 数据库 ipad-clock-db 已创建（2026-12-16），迁移 0001 已应用。
+# D1 数据库：部署时自行创建并把输出的 database_id 填到下面（占位值不可用）。
 [[d1_databases]]
 binding = "DB"
 database_name = "ipad-clock-db"
-database_id = "43a74d9b-52f8-4f43-94f8-3aa4365d3df7"
+database_id = "00000000-0000-0000-0000-000000000000" # 部署时替换为自己的 D1 database_id
 migrations_dir = "migrations"
 
 [vars]
-# 时钟页（GitHub Pages）跨域调用设备接口时允许的 Origin。
-ALLOWED_ORIGIN = "https://lwn2004.github.io"
+# 时钟页跨域调用设备接口时允许的 Origin，部署时换成自己的时钟页 Origin
+# （如 GitHub Pages 的 https://<user>.github.io）。不配置则不放行跨域。
+ALLOWED_ORIGIN = "https://example.github.io"
 
 # 天气定时抓取：每小时第 7 分钟（避开整点上游拥堵），UTC。
 # 通过 API 部署（不用 wrangler）时 triggers 不随脚本上传，

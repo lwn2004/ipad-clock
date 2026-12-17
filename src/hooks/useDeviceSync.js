@@ -3,8 +3,8 @@ import { computed, ref } from 'vue'
 
 // M3 设备同步：单例模块，App 与各视图共享同一份状态。
 // iOS 9 约束：无 fetch（axios 走 XHR）、localStorage 可能抛错（隐私模式）需兜底。
-const API_BASE = (import.meta.env && import.meta.env.VITE_DEVICE_API_BASE) || 'https://clock.linwn.net'
 const TOKEN_KEY = 'ipad-clock:device-token'
+const API_BASE_KEY = 'ipad-clock:api-base'
 const NAME_KEY = 'ipad-clock:device-name'
 const CACHE_KEY = 'ipad-clock:state-cache'
 const POLL_MS = 5000
@@ -42,6 +42,29 @@ function parseQuery() {
 const query = parseQuery()
 const previewMode = query.preview === '1'
 
+// 服务器地址运行时配置（仓库不写死任何个人域名）：
+// 优先级 构建环境变量 VITE_DEVICE_API_BASE > localStorage > URL 参数 ?api=
+function normalizeApiBase(value) {
+  if (!value || typeof value !== 'string') return ''
+  const trimmed = value.trim().replace(/\/+$/, '')
+  // 只接受 https://host[:port][/path]，拒绝空格与非 https
+  if (!/^https:\/\/[^\s/]+(:\d+)?(\/[^\s]*)?$/.test(trimmed)) return ''
+  return trimmed
+}
+
+function resolveApiBase() {
+  const fromEnv = normalizeApiBase(import.meta.env && import.meta.env.VITE_DEVICE_API_BASE)
+  if (fromEnv) return fromEnv
+  const stored = normalizeApiBase(storageGet(API_BASE_KEY))
+  if (stored) return stored
+  const fromQuery = normalizeApiBase(query.api)
+  if (fromQuery) {
+    storageSet(API_BASE_KEY, fromQuery)
+    return fromQuery
+  }
+  return ''
+}
+
 // --- 共享状态 ---
 const paired = ref(false)
 const deviceName = ref('')
@@ -58,6 +81,8 @@ const serverOffsetMs = ref(null) // 服务器时间 - 本地时间；null 表示
 const notice = ref('')
 const showDeviceInfo = ref(false)
 const previewMessage = ref(null)
+const apiBase = ref('')
+const needsApiBase = computed(() => !apiBase.value)
 
 let token = null
 let pollTimer = null
@@ -144,17 +169,17 @@ function clearPairing(reason) {
 
 function schedulePoll(delay) {
   if (pollTimer) clearTimeout(pollTimer)
-  if (!paired.value || previewMode) return
+  if (!paired.value || previewMode || !apiBase.value) return
   pollTimer = setTimeout(pollState, delay)
 }
 
 async function pollState() {
-  if (!paired.value || !token) return
+  if (!paired.value || !token || !apiBase.value) return
   const t0 = Date.now()
   try {
     const params = {}
     if (signature.value) params.since = signature.value
-    const response = await axios.get(`${API_BASE}/api/device/state`, {
+    const response = await axios.get(`${apiBase.value}/api/device/state`, {
       params,
       headers: { Authorization: `Bearer ${token}` },
       timeout: 10000,
@@ -203,17 +228,28 @@ function startPolling() {
   schedulePoll(0)
 }
 
+// 保存服务器地址。改地址不清令牌：同一服务器换域名时可直接续用；
+// 换到另一台服务器时旧令牌会被拒（401/403）并自动回未配对重新配对。
+function setApiBase(value) {
+  const normalized = normalizeApiBase(value)
+  if (!normalized) return { ok: false, error: '请输入合法的 https 服务器地址，如 https://clock.example.com' }
+  apiBase.value = normalized
+  storageSet(API_BASE_KEY, normalized)
+  if (paired.value && token) startPolling()
+  return { ok: true }
+}
+
 // --- 配对 ---
 async function createPairing() {
   const t0 = Date.now()
-  const response = await axios.post(`${API_BASE}/api/device/pairings`, {}, { timeout: 10000 })
+  const response = await axios.post(`${apiBase.value}/api/device/pairings`, {}, { timeout: 10000 })
   updateOffset(response.data && response.data.server_time, t0, Date.now())
   return response.data // { pairing_id, code, provisional_secret, expires_at, server_time }
 }
 
 async function checkPairing(pairingId, provisionalSecret) {
   const t0 = Date.now()
-  const response = await axios.get(`${API_BASE}/api/device/pairings/${encodeURIComponent(pairingId)}`, {
+  const response = await axios.get(`${apiBase.value}/api/device/pairings/${encodeURIComponent(pairingId)}`, {
     headers: { 'X-Provisional-Secret': provisionalSecret },
     timeout: 10000,
   })
@@ -247,7 +283,7 @@ async function markRead(item) {
   try {
     if (item.type === 'reminder') {
       await axios.post(
-        `${API_BASE}/api/device/reminders/${encodeURIComponent(item.id)}/read`,
+        `${apiBase.value}/api/device/reminders/${encodeURIComponent(item.id)}/read`,
         { occurrence_date: item.occurrence_date },
         { headers: { Authorization: `Bearer ${token}` }, timeout: 10000 },
       )
@@ -255,7 +291,7 @@ async function markRead(item) {
     }
     else {
       await axios.post(
-        `${API_BASE}/api/device/messages/${encodeURIComponent(item.publication_id)}/read`,
+        `${apiBase.value}/api/device/messages/${encodeURIComponent(item.publication_id)}/read`,
         {},
         { headers: { Authorization: `Bearer ${token}` }, timeout: 10000 },
       )
@@ -348,6 +384,7 @@ function initDeviceSync() {
     initPreview()
     return
   }
+  apiBase.value = resolveApiBase()
   initialAssetSignature = assetSignatureFromHtml(document.documentElement.innerHTML)
   versionTimer = setInterval(checkVersion, 10 * 60 * 1000)
   token = storageGet(TOKEN_KEY)
@@ -377,6 +414,9 @@ export function useDeviceSync() {
     showDeviceInfo,
     previewMessage,
     messageMode,
+    apiBase,
+    needsApiBase,
+    setApiBase,
     initDeviceSync,
     createPairing,
     checkPairing,
