@@ -617,7 +617,8 @@ export async function refreshWeather(env, now = Date.now(), fetchImpl = null) {
   const forecastUrl = 'https://api.open-meteo.com/v1/forecast'
     + `?latitude=${latitude}&longitude=${longitude}`
     + '&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,uv_index'
-    + '&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max'
+    + '&hourly=precipitation_probability'
+    + '&daily=temperature_2m_max,temperature_2m_min'
     + '&timezone=Asia%2FShanghai&forecast_days=1';
   const airUrl = 'https://air-quality-api.open-meteo.com/v1/air-quality'
     + `?latitude=${latitude}&longitude=${longitude}`
@@ -659,9 +660,16 @@ export async function refreshWeather(env, now = Date.now(), fetchImpl = null) {
   const current = forecast.current;
   const daily = forecast.daily || {};
   const dailyFirst = (field) => (Array.isArray(daily[field]) ? numOrNull(daily[field][0]) : null);
+  // 降雨概率取当前小时值（与旧时钟页直连口径一致）：hourly 数组按
+  // 北京时间当前小时对齐，cron 每小时刷新正好跟上。
+  const beijing = new Date(now + 8 * 3600 * 1000);
+  const hourKey = `${beijing.toISOString().slice(0, 13)}:00`;
+  const hourly = forecast.hourly || {};
+  const hourIndex = Array.isArray(hourly.time) ? hourly.time.indexOf(hourKey) : -1;
+  const precipProbability = hourIndex >= 0 && Array.isArray(hourly.precipitation_probability)
+    ? numOrNull(hourly.precipitation_probability[hourIndex]) : null;
   // 归一化字段：weather_code/us_aqi/is_day 与时钟前端现有口径同名，
-  // 其余用短名；M3 时钟页按此结构消费。降雨概率为今日最大值
-  // （daily precipitation_probability_max），与旧时钟页的当前小时值口径不同。
+  // 其余用短名；M3 时钟页按此结构消费。
   const payload = {
     city_name: settings.city_name,
     latitude,
@@ -674,7 +682,7 @@ export async function refreshWeather(env, now = Date.now(), fetchImpl = null) {
     uv_index: numOrNull(current.uv_index),
     temp_max: dailyFirst('temperature_2m_max'),
     temp_min: dailyFirst('temperature_2m_min'),
-    precipitation_probability: dailyFirst('precipitation_probability_max'),
+    precipitation_probability: precipProbability,
     us_aqi: usAqi,
     fetched_at: now,
   };

@@ -176,8 +176,8 @@ npx wrangler secret put SETUP_TOKEN
   `city_name`、`latitude`、`longitude`、`temperature`（°C）、
   `weather_code`（WMO 代码）、`is_day`（1/0）、`humidity`（%）、
   `apparent_temperature`（体感 °C）、`uv_index`、`temp_max`/`temp_min`
-  （今日最高/最低 °C）、`precipitation_probability`（今日降雨概率最大值 %，
-  口径与旧时钟页的当前小时值不同）、`us_aqi`（美标 US AQI）、
+  （今日最高/最低 °C）、`precipitation_probability`（北京时间当前小时
+  降雨概率 %，与旧时钟页直连口径一致）、`us_aqi`（美标 US AQI）、
   `fetched_at`（epoch 毫秒）。无缓存时 state 的 `weather` 为 null。
 - forecast 抓取失败保留旧缓存并记 `status=error`；AQI 失败存无 AQI 的
   新数据（`us_aqi:null`），天气主体更新优先。
