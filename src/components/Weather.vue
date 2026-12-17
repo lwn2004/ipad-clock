@@ -173,7 +173,7 @@ const Math = window.Math
                 {{ fmt(display.aqi) }}
               </span>
               <span id="aqi-label" class="opacity-60 whitespace-nowrap" :class="aqiInfo.color">
-                {{ aqiInfo?.label || '-' }}<span v-if="paired"> 美标</span>
+                {{ aqiInfo?.label || '-' }}
               </span>
             </div>
             <Leaf class="environment-data-icon text-green-300/60 flex-shrink-0 ml-1" />

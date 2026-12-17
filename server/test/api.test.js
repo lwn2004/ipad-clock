@@ -731,14 +731,19 @@ describe('weather (m5)', () => {
   const csrf = { 'X-Requested-With': 'fetch' };
 
   function forecastPayload(temp = 28.4) {
+    // hourly 降雨概率值=小时数，断言可验证取的是北京时间当前小时
+    const beijingDate = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
     return {
       current: {
         temperature_2m: temp, relative_humidity_2m: 71,
         apparent_temperature: 31.2, is_day: 1, weather_code: 2, uv_index: 5.6,
       },
+      hourly: {
+        time: Array.from({ length: 24 }, (_, h) => `${beijingDate}T${String(h).padStart(2, '0')}:00`),
+        precipitation_probability: Array.from({ length: 24 }, (_, h) => h),
+      },
       daily: {
         temperature_2m_max: [30.1], temperature_2m_min: [24.3],
-        precipitation_probability_max: [40],
       },
     };
   }
@@ -873,7 +878,9 @@ describe('weather (m5)', () => {
     assert.equal(refreshed.data.weather.weather_code, 2);
     assert.equal(refreshed.data.weather.humidity, 71);
     assert.equal(refreshed.data.weather.temp_max, 30.1);
-    assert.equal(refreshed.data.weather.precipitation_probability, 40);
+    // 降雨概率=北京时间当前小时值（假数据值=小时数）
+    assert.equal(refreshed.data.weather.precipitation_probability,
+      new Date(Date.now() + 8 * 3600 * 1000).getUTCHours());
     assert.equal(refreshed.data.weather.us_aqi, 87);
     assert.ok(refreshed.data.weather.fetched_at > 0);
     // 上游参数口径
