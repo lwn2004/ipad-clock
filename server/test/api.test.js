@@ -5,14 +5,14 @@ import { hashPassword, randomPairingCode, timingSafeEqual, verifyPassword } from
 import worker, { handleRequest, refreshWeather, scheduled } from '../src/index.js';
 import { FakeD1 } from './fake-d1.js';
 
-const BASE = 'https://clock.linwn.net';
+const BASE = 'https://clock.example.com';
 const SETUP_TOKEN = 'test-setup-token';
 const PASSWORD = 'correct horse battery';
 
 let env;
 
 function makeEnv() {
-  return { DB: new FakeD1(), SETUP_TOKEN, ALLOWED_ORIGIN: 'https://lwn2004.github.io' };
+  return { DB: new FakeD1(), SETUP_TOKEN, ALLOWED_ORIGIN: 'https://example.github.io' };
 }
 
 async function call(method, path, { body, headers = {}, cookie, now } = {}) {
@@ -268,7 +268,7 @@ describe('CORS for device API', () => {
   test('preflight and actual request allow GitHub Pages origin only', async () => {
     const preflight = await call('OPTIONS', '/api/device/state', {
       headers: {
-        Origin: 'https://lwn2004.github.io',
+        Origin: 'https://example.github.io',
         'Access-Control-Request-Method': 'GET',
         'Access-Control-Request-Headers': 'authorization',
       },
@@ -276,7 +276,7 @@ describe('CORS for device API', () => {
     assert.equal(preflight.status, 204);
     assert.equal(
       preflight.headers.get('Access-Control-Allow-Origin'),
-      'https://lwn2004.github.io',
+      'https://example.github.io',
     );
     assert.match(preflight.headers.get('Access-Control-Allow-Headers'), /Authorization/);
 

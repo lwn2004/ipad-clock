@@ -1,7 +1,7 @@
 # ipad-clock server（一期服务端）
 
 Cloudflare Worker + D1，纯 JS ES modules、零运行时依赖。
-正式地址 `https://clock.linwn.net`，时钟页在 GitHub Pages 跨域调用设备接口。
+部署到自己的域名（下文以 `https://clock.example.com` 占位），时钟页跨域调用设备接口。仓库不写死任何个人域名，部署配置见下。
 
 范围：健康检查、管理员初始化/登录/登出/改密码、设备配对
 （申请 → 管理员认领 → 设备一次性领取令牌）、设备列表/禁用/启用、
@@ -9,7 +9,7 @@ Cloudflare Worker + D1，纯 JS ES modules、零运行时依赖。
 天气（Open-Meteo 服务端每小时抓取缓存，state 下发）、
 日期提醒（二期）、暂停/恢复、备份导出/覆盖恢复、操作日志（三期）。
 后台管理界面在 `admin/`（Vue 3），构建产物由本 Worker 静态资源托管，
-打开 `https://clock.linwn.net/` 即后台。
+打开 `https://clock.example.com/` 即后台。
 
 ## 本地开发
 
@@ -39,31 +39,30 @@ SETUP_TOKEN=本地随便填一个长随机串
 
 ## 首次部署（Cloudflare）
 
-前置：`linwn.net` 的 zone 在同一个 Cloudflare 账号下。
+前置：自有域名的 zone 在同一个 Cloudflare 账号下；先改 `wrangler.toml`：取消注释 routes 并填自己的域名、填 D1 `database_id`、`ALLOWED_ORIGIN` 填时钟页 Origin（如 `https://<user>.github.io`）。
 
 ```bash
 cd admin && npm install && npm run build   # 先构建后台，产物 admin/dist
 cd ../server
 npx wrangler login
-# D1 数据库 ipad-clock-db 已创建、database_id 已填入 wrangler.toml，
-# 迁移 0001 已于 2026-12-16 应用到远程库；新环境才需要：
-#   npx wrangler d1 create ipad-clock-db   # 输出的 id 填进 wrangler.toml
+# 新环境先建 D1，输出的 id 填进 wrangler.toml 的 database_id：
+#   npx wrangler d1 create ipad-clock-db
 npm run db:migrate:remote   # 已应用的迁移会跳过
 npx wrangler secret put SETUP_TOKEN   # 输入一个长随机串，只用一次
 npm run deploy
 ```
 
 部署会按 `wrangler.toml` 的 custom domain 路由为
-`clock.linwn.net` 创建 DNS 记录并签发证书。
+所填域名创建 DNS 记录并签发证书。
 
 验证：
 
 ```bash
-curl https://clock.linwn.net/api/health
+curl https://clock.example.com/api/health
 # {"ok":true,"server_time":...,"version":"phase3"}
 ```
 
-**上线前必须在 iPad 2 真机打开 `https://clock.linwn.net/api/health`**
+**上线前必须在 iPad 2 真机打开 `https://clock.example.com/api/health`**
 确认证书与连通性（iOS 9 根证书库旧），通不过先解决域名/证书再继续。
 
 ## 首次创建管理员（bootstrap）
@@ -73,7 +72,7 @@ curl https://clock.linwn.net/api/health
 输入 SETUP_TOKEN 与密码；也可以用下面的 curl。
 
 ```bash
-curl -X POST https://clock.linwn.net/api/admin/bootstrap \
+curl -X POST https://clock.example.com/api/admin/bootstrap \
   -H 'Content-Type: application/json' \
   -H 'X-Setup-Token: <刚才设置的 SETUP_TOKEN>' \
   -d '{"password":"<管理员密码>"}'
@@ -275,6 +274,11 @@ npx wrangler secret put SETUP_TOKEN
 - 会话 Cookie：HttpOnly、Secure、SameSite=Lax，7 天滑动过期。
 - CSRF：Cookie 鉴权的写操作必须带 `X-Requested-With` 自定义头；
   login/bootstrap 校验 Origin 同源。
-- CORS：设备接口只允许 `https://lwn2004.github.io`，
+- CORS：设备接口只允许环境变量 `ALLOWED_ORIGIN` 配置的 Origin（无默认值，未配置不放行跨域），
   在 `wrangler.toml` 的 `ALLOWED_ORIGIN` 修改。
+- 时钟页服务器地址运行时配置（仓库不写死）：构建环境变量
+  `VITE_DEVICE_API_BASE` > 设备 localStorage > URL 参数
+  `?api=https://clock.example.com`（访问时存入 localStorage）；
+  都没有时在 iPad 上点角落「未配对」先输入地址再配对，
+  已配对设备升级后角落提示「需设置服务器地址」，输入一次即可、令牌不丢。
 - 配对令牌在设备领取时才生成，明文不落库、只下发一次。

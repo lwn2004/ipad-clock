@@ -43,7 +43,6 @@ const AUDIT_LOG_TYPES = [
   'settings_update', 'pause', 'resume',
   'backup_export', 'restore', 'weather_refresh_failed',
 ];
-const DEFAULT_ALLOWED_ORIGIN = 'https://lwn2004.github.io';
 const MESSAGE_COLORS = ['#ffffff', '#ffd60a', '#ff9f0a', '#ff453a', '#30d158', '#64d2ff', '#ff6482'];
 const MESSAGE_FONT_SIZES = ['s', 'm', 'l', 'xl'];
 const MESSAGE_ALIGNS = ['left', 'center', 'right'];
@@ -2411,7 +2410,11 @@ const routes = [
 ];
 
 function corsHeaders(request, env) {
-  const allowed = env.ALLOWED_ORIGIN || DEFAULT_ALLOWED_ORIGIN;
+  // 无默认 Origin（仓库不写死个人域名）：未配置 ALLOWED_ORIGIN 时
+  // 不放行任何跨域请求；同源请求不依赖 CORS，不受影响。
+  // 生产部署时须显式设置 ALLOWED_ORIGIN 为时钟页 Origin。
+  const allowed = env.ALLOWED_ORIGIN;
+  if (!allowed) return {};
   const origin = request.headers.get('Origin');
   if (origin !== allowed) return {};
   return {

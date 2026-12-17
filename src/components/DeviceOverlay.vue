@@ -3,10 +3,11 @@ import { computed, onUnmounted, ref } from 'vue'
 import { useDeviceSync } from '../hooks/useDeviceSync'
 
 const sync = useDeviceSync()
-const { paired, deviceName, paused, lastSyncAt, online, notice, showDeviceInfo, previewMode, serverOffsetMs } = sync
+const { paired, deviceName, paused, lastSyncAt, online, notice, showDeviceInfo, previewMode, serverOffsetMs, apiBase, needsApiBase } = sync
 
 // 角落状态：未配对可点开配对；已配对显示暂停/断网/最后同步（断网显眼，正常弱化）
 const cornerText = computed(() => {
+  if (needsApiBase.value) return paired.value ? '需设置服务器地址' : '未配对'
   if (!paired.value) return '未配对'
   const parts = []
   if (paused.value) parts.push('已暂停')
@@ -20,7 +21,7 @@ const cornerText = computed(() => {
   }
   return parts.join(' · ')
 })
-const cornerAlert = computed(() => paired.value && !online.value)
+const cornerAlert = computed(() => needsApiBase.value || (paired.value && !online.value))
 
 // --- 配对弹层 ---
 const showPairing = ref(false)
@@ -108,8 +109,33 @@ async function pollPairing() {
   }
 }
 
+// --- 服务器地址设置（仓库不写死域名，运行时输入并存 localStorage） ---
+const showApiSettings = ref(false)
+const apiInput = ref('')
+const apiError = ref('')
+const apiThenPair = ref(false)
+
+function openApiSettings(thenPair) {
+  apiThenPair.value = !!thenPair
+  apiInput.value = apiBase.value || 'https://'
+  apiError.value = ''
+  showApiSettings.value = true
+}
+
+function saveApiSettings() {
+  const result = sync.setApiBase(apiInput.value)
+  if (!result.ok) {
+    apiError.value = result.error
+    return
+  }
+  showApiSettings.value = false
+  if (apiThenPair.value && !paired.value) startPairing()
+  else sync.showNotice('服务器地址已保存')
+}
+
 function onCornerClick() {
-  if (!paired.value) startPairing()
+  if (needsApiBase.value) openApiSettings(!paired.value)
+  else if (!paired.value) startPairing()
   else showDeviceInfo.value = true
 }
 
@@ -174,6 +200,32 @@ onUnmounted(stopPairingTimers)
       </div>
     </div>
 
+    <!-- 服务器地址弹层 -->
+    <div v-if="showApiSettings" class="device-modal-mask" @click.self="showApiSettings = false">
+      <div class="device-modal">
+        <div class="device-modal-title">
+          服务器地址
+        </div>
+        <div class="device-modal-text">
+          输入后台服务器地址（https），保存后继续{{ apiThenPair ? '配对' : '同步' }}。
+          改地址不会清除配对令牌；换到另一台服务器时可能需重新配对。
+        </div>
+        <input
+          v-model="apiInput" class="device-input" type="url" autocomplete="off"
+          placeholder="https://clock.example.com"
+        >
+        <div v-if="apiError" class="device-modal-text device-error">
+          {{ apiError }}
+        </div>
+        <button class="device-btn device-btn-primary" @click="saveApiSettings">
+          保存
+        </button>
+        <button class="device-btn" @click="showApiSettings = false">
+          取消
+        </button>
+      </div>
+    </div>
+
     <!-- 已配对信息弹层（本地设置已锁定，只显示设备状态与解绑） -->
     <div v-if="showDeviceInfo && paired" class="device-modal-mask" @click.self="showDeviceInfo = false">
       <div class="device-modal">
@@ -187,6 +239,12 @@ onUnmounted(stopPairingTimers)
           {{ online ? '连接正常' : '当前断网，显示最后同步内容' }}
           <span v-if="paused"> · 已暂停显示消息</span>
         </div>
+        <div class="device-modal-text">
+          服务器：{{ apiBase || '未设置' }}
+        </div>
+        <button class="device-btn" @click="showDeviceInfo = false; openApiSettings(false)">
+          修改服务器地址
+        </button>
         <button class="device-btn device-btn-danger" @click="sync.unpair()">
           解绑本设备
         </button>
@@ -281,6 +339,23 @@ onUnmounted(stopPairingTimers)
   letter-spacing: 0.15em;
   margin: 2vh 0;
   font-family: 'SFCompactRounded', monospace;
+}
+
+.device-input {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 3vh;
+  padding: 1.6vh 2vw;
+  border: none;
+  border-radius: 1.5vh;
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  text-align: center;
+  margin-bottom: 1vh;
+}
+
+.device-error {
+  color: #ff6961;
 }
 
 .device-btn {
